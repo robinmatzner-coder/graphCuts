@@ -10,7 +10,7 @@ from torch import nn
 from torch.utils.data import DataLoader
 
 from graphcuts.cli import create_console, create_progress, print_key_value_table
-from graphcuts.data import GraphSampleDataset, load_dataset_bundle
+from graphcuts.data import GraphSampleDataset, collate_graph_batch, load_dataset_bundle
 from graphcuts.evaluate import collect_model_records, summarize_records
 from graphcuts.models import DualChannelMPNN
 from graphcuts.objectives import (
@@ -28,12 +28,8 @@ except ImportError:  # pragma: no cover - tqdm is currently a project dependency
     tqdm = None
 
 
-def _collate_graphs(batch: list[dict]) -> list[dict]:
-    return batch
-
-
 def _supervised_aux_loss(logits: torch.Tensor, label_partition: torch.Tensor) -> torch.Tensor:
-    target = label_partition.to(torch.float32)
+    target = label_partition.to(device=logits.device, dtype=torch.float32)
     criterion = nn.BCEWithLogitsLoss()
     return torch.minimum(
         criterion(logits, target),
@@ -149,7 +145,7 @@ def train_soft_model(
         model.load_state_dict(init_state["model_state"])
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1))
-    loader = DataLoader(GraphSampleDataset(train_samples), batch_size=batch_size, shuffle=True, collate_fn=_collate_graphs)
+    loader = DataLoader(GraphSampleDataset(train_samples), batch_size=batch_size, shuffle=True, collate_fn=collate_graph_batch)
 
     history: list[dict[str, float | int]] = []
     best_selection_metric = float("inf")
@@ -242,21 +238,31 @@ def train_soft_model(
                     batch_iterator = loader
 
                 for batch in batch_iterator:
+                    batch = move_sample_to_device(batch, torch_device)
                     optimizer.zero_grad()
+                    logits = model(
+                        batch["node_features"],
+                        batch["structural_edges"],
+                        batch["traffic_edges"],
+                        batch["traffic_weights"],
+                    )
                     batch_loss = torch.zeros((), device=torch_device)
                     batch_ratio = 0.0
                     batch_supervised_loss = 0.0
-                    for sample in batch:
-                        sample = move_sample_to_device(sample, torch_device)
-                        logits = model(
-                            sample["node_features"],
-                            sample["structural_edges"],
-                            sample["traffic_edges"],
-                            sample["traffic_weights"],
-                        )
+                    for graph_index, (node_start, node_end) in enumerate(batch["graph_node_slices"]):
+                        structural_start, structural_end = batch["graph_structural_edge_slices"][graph_index]
+                        traffic_start, traffic_end = batch["graph_traffic_edge_slices"][graph_index]
+                        graph_sample = {
+                            "structural_edges": batch["structural_edges"][:, structural_start:structural_end] - node_start,
+                            "traffic_edges": batch["traffic_edges"][:, traffic_start:traffic_end] - node_start,
+                            "traffic_weights": batch["traffic_weights"][traffic_start:traffic_end],
+                        }
+                        graph_logits = logits[node_start:node_end]
+                        if bool(batch["graph_has_label"][graph_index].item()):
+                            graph_sample["label_partition"] = batch["label_partition"][node_start:node_end]
                         loss, metrics = _soft_loss(
-                            sample,
-                            logits,
+                            graph_sample,
+                            graph_logits,
                             alpha=alpha,
                             target_balance=target_balance,
                             lambda_balance=lambda_balance,
@@ -269,21 +275,22 @@ def train_soft_model(
                         batch_loss = batch_loss + loss
                         batch_ratio += metrics["ratio"]
                         batch_supervised_loss += metrics["supervised_loss"]
-                    batch_loss = batch_loss / max(len(batch), 1)
+                    batch_loss = batch_loss / max(int(batch["num_graphs"]), 1)
                     batch_loss.backward()
                     torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                     optimizer.step()
                     global_step += 1
                     running_loss += float(batch_loss.item())
-                    running_ratio += batch_ratio / max(len(batch), 1)
-                    running_supervised_loss += batch_supervised_loss / max(len(batch), 1)
+                    batch_graph_count = max(int(batch["num_graphs"]), 1)
+                    running_ratio += batch_ratio / batch_graph_count
+                    running_supervised_loss += batch_supervised_loss / batch_graph_count
                     batch_count += 1
                     log_wandb_metrics(
                         wandb_run,
                         {
                             "batch/loss": float(batch_loss.item()),
-                            "batch/soft_ratio": batch_ratio / max(len(batch), 1),
-                            "batch/supervised_aux": batch_supervised_loss / max(len(batch), 1),
+                            "batch/soft_ratio": batch_ratio / batch_graph_count,
+                            "batch/supervised_aux": batch_supervised_loss / batch_graph_count,
                             "batch/epoch": epoch,
                             "batch/temperature": epoch_temperature,
                             "batch/lr": optimizer.param_groups[0]["lr"],

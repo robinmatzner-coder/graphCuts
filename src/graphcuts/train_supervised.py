@@ -9,7 +9,7 @@ from torch import nn
 from torch.utils.data import DataLoader
 
 from graphcuts.cli import create_console, create_progress, print_key_value_table
-from graphcuts.data import GraphSampleDataset, load_dataset_bundle
+from graphcuts.data import GraphSampleDataset, collate_graph_batch, load_dataset_bundle
 from graphcuts.evaluate import collect_model_records, summarize_records
 from graphcuts.models import DualChannelMPNN
 from graphcuts.utils import choose_device, ensure_parent_dir, move_sample_to_device, set_seed
@@ -21,12 +21,8 @@ except ImportError:  # pragma: no cover - tqdm is currently a project dependency
     tqdm = None
 
 
-def _collate_graphs(batch: list[dict]) -> list[dict]:
-    return batch
-
-
 def _supervised_loss(logits: torch.Tensor, label_partition: torch.Tensor) -> torch.Tensor:
-    target = label_partition.to(torch.float32)
+    target = label_partition.to(device=logits.device, dtype=torch.float32)
     criterion = nn.BCEWithLogitsLoss()
     return torch.minimum(
         criterion(logits, target),
@@ -86,7 +82,7 @@ def train_supervised_model(
         dropout=dropout,
     ).to(torch_device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-    loader = DataLoader(GraphSampleDataset(train_samples), batch_size=batch_size, shuffle=True, collate_fn=_collate_graphs)
+    loader = DataLoader(GraphSampleDataset(train_samples), batch_size=batch_size, shuffle=True, collate_fn=collate_graph_batch)
 
     history: list[dict[str, float | int]] = []
     best_regret = float("inf")
@@ -157,18 +153,22 @@ def train_supervised_model(
                     batch_iterator = loader
 
                 for batch in batch_iterator:
+                    batch = move_sample_to_device(batch, torch_device)
                     optimizer.zero_grad()
+                    logits = model(
+                        batch["node_features"],
+                        batch["structural_edges"],
+                        batch["traffic_edges"],
+                        batch["traffic_weights"],
+                    )
                     batch_loss = torch.zeros((), device=torch_device)
-                    for sample in batch:
-                        sample = move_sample_to_device(sample, torch_device)
-                        logits = model(
-                            sample["node_features"],
-                            sample["structural_edges"],
-                            sample["traffic_edges"],
-                            sample["traffic_weights"],
-                        )
-                        batch_loss = batch_loss + _supervised_loss(logits, sample["label_partition"])
-                    batch_loss = batch_loss / max(len(batch), 1)
+                    for graph_index, (node_start, node_end) in enumerate(batch["graph_node_slices"]):
+                        graph_logits = logits[node_start:node_end]
+                        graph_labels = batch["label_partition"][node_start:node_end]
+                        if not bool(batch["graph_has_label"][graph_index].item()):
+                            continue
+                        batch_loss = batch_loss + _supervised_loss(graph_logits, graph_labels)
+                    batch_loss = batch_loss / max(int(batch["num_graphs"]), 1)
                     batch_loss.backward()
                     torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                     optimizer.step()

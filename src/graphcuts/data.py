@@ -48,6 +48,71 @@ class GraphSampleDataset(Dataset):
         return self.samples[index]
 
 
+def collate_graph_batch(batch: list[dict]) -> dict:
+    if not batch:
+        raise ValueError("Cannot collate an empty batch.")
+
+    node_features: list[torch.Tensor] = []
+    structural_edges: list[torch.Tensor] = []
+    traffic_edges: list[torch.Tensor] = []
+    traffic_weights: list[torch.Tensor] = []
+    label_partitions: list[torch.Tensor] = []
+    graph_node_slices: list[tuple[int, int]] = []
+    graph_structural_edge_slices: list[tuple[int, int]] = []
+    graph_traffic_edge_slices: list[tuple[int, int]] = []
+    graph_has_label: list[bool] = []
+
+    node_offset = 0
+    structural_edge_offset = 0
+    traffic_edge_offset = 0
+    for sample in batch:
+        num_nodes = int(sample["num_nodes"])
+        sample_structural_edges = sample["structural_edges"]
+        sample_traffic_edges = sample["traffic_edges"]
+        sample_traffic_weights = sample["traffic_weights"]
+
+        node_features.append(sample["node_features"])
+        structural_edges.append(sample_structural_edges + node_offset)
+        traffic_edges.append(sample_traffic_edges + node_offset)
+        traffic_weights.append(sample_traffic_weights)
+        graph_node_slices.append((node_offset, node_offset + num_nodes))
+        graph_structural_edge_slices.append(
+            (
+                structural_edge_offset,
+                structural_edge_offset + sample_structural_edges.shape[1],
+            )
+        )
+        graph_traffic_edge_slices.append(
+            (
+                traffic_edge_offset,
+                traffic_edge_offset + sample_traffic_edges.shape[1],
+            )
+        )
+        if "label_partition" in sample:
+            label_partitions.append(sample["label_partition"])
+            graph_has_label.append(True)
+        else:
+            label_partitions.append(torch.zeros(num_nodes, dtype=torch.int64))
+            graph_has_label.append(False)
+
+        node_offset += num_nodes
+        structural_edge_offset += sample_structural_edges.shape[1]
+        traffic_edge_offset += sample_traffic_edges.shape[1]
+
+    return {
+        "num_graphs": len(batch),
+        "node_features": torch.cat(node_features, dim=0),
+        "structural_edges": torch.cat(structural_edges, dim=1),
+        "traffic_edges": torch.cat(traffic_edges, dim=1),
+        "traffic_weights": torch.cat(traffic_weights, dim=0),
+        "label_partition": torch.cat(label_partitions, dim=0),
+        "graph_has_label": torch.tensor(graph_has_label, dtype=torch.bool),
+        "graph_node_slices": graph_node_slices,
+        "graph_structural_edge_slices": graph_structural_edge_slices,
+        "graph_traffic_edge_slices": graph_traffic_edge_slices,
+    }
+
+
 def _dataset_compression_for_path(path: Path) -> str:
     suffixes = path.suffixes
     if suffixes[-2:] == [".pt", ".xz"] or (suffixes and suffixes[-1] == ".xz"):
