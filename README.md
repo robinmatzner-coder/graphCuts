@@ -92,7 +92,9 @@ python scripts/train_soft.py \
   --wandb-run-name soft-baseline
 ```
 
-For faster large runs, both trainers also support `--eval-max-samples` so epoch-time evaluation only checks a prefix of the labelled train/validation splits instead of the full split.
+For faster large runs, both trainers also support `--eval-max-samples` so epoch-time evaluation only checks a prefix of the labelled train/validation splits instead of the full split. You can further cut monitoring overhead with `--eval-every 5`, and training-time evaluation skips local-search refinement by default unless you pass `--eval-refine`.
+
+On CUDA devices, the trainers can also overlap data loading with `--loader-workers`, use automatic mixed precision by default, and optionally enable `--compile-model`. The compile flag is intentionally restricted to CUDA in this project because it is unreliable on the current macOS CPU/MPS stack.
 
 The soft trainer also supports optional warm starts, temperature schedules, and supervised auxiliary loss on exact-labelled samples:
 

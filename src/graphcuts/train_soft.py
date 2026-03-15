@@ -131,6 +131,8 @@ def train_soft_model(
     prefetch_factor: int = 2,
     eval_every: int = 1,
     eval_refine: bool = False,
+    amp: bool | None = None,
+    compile_model: bool = False,
 ) -> dict:
     set_seed(seed)
     torch_device = choose_device(device)
@@ -149,7 +151,18 @@ def train_soft_model(
     if init_checkpoint is not None:
         init_state = torch.load(Path(init_checkpoint), map_location=torch_device)
         model.load_state_dict(init_state["model_state"])
+    amp_enabled = torch_device.type == "cuda" if amp is None else (amp and torch_device.type == "cuda")
+    if compile_model:
+        if torch_device.type != "cuda":
+            raise RuntimeError("torch.compile is currently only enabled for CUDA devices in this project.")
+        if not hasattr(torch, "compile"):
+            raise RuntimeError("torch.compile is not available in this PyTorch build.")
+        try:
+            model = torch.compile(model, dynamic=True)
+        except TypeError:
+            model = torch.compile(model)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1))
     resolved_loader_workers, loader_kwargs = configure_dataloader(
         torch_device,
@@ -204,6 +217,8 @@ def train_soft_model(
             "pin_memory": pin_memory_enabled,
             "eval_every": eval_every,
             "eval_refine": eval_refine,
+            "amp": amp_enabled,
+            "compile_model": compile_model,
             "dataset": {
                 "train_samples": len(train_samples),
                 "train_exact_labels": len(train_labelled_samples),
@@ -230,6 +245,8 @@ def train_soft_model(
             ("eval refine", eval_refine),
             ("loader workers", resolved_loader_workers),
             ("pin memory", pin_memory_enabled),
+            ("amp", amp_enabled),
+            ("compile", compile_model),
             ("temperature", temperature),
             ("temperature end", temperature_end if temperature_end is not None else "disabled"),
             ("checkpoint", checkpoint_path if checkpoint_path is not None else "disabled"),
@@ -266,48 +283,51 @@ def train_soft_model(
 
                 for batch in batch_iterator:
                     batch = move_sample_to_device(batch, torch_device, non_blocking=pin_memory_enabled)
-                    optimizer.zero_grad()
-                    logits = model(
-                        batch["node_features"],
-                        batch["structural_edges_directed"],
-                        batch["traffic_edges_directed"],
-                        batch["traffic_weights_directed"],
-                        batch["structural_weights_directed"],
-                        edges_are_directed=True,
-                    )
-                    batch_loss = torch.zeros((), device=torch_device)
-                    batch_ratio = 0.0
-                    batch_supervised_loss = 0.0
-                    for graph_index, (node_start, node_end) in enumerate(batch["graph_node_slices"]):
-                        structural_start, structural_end = batch["graph_structural_edge_slices"][graph_index]
-                        traffic_start, traffic_end = batch["graph_traffic_edge_slices"][graph_index]
-                        graph_sample = {
-                            "structural_edges": batch["structural_edges"][:, structural_start:structural_end] - node_start,
-                            "traffic_edges": batch["traffic_edges"][:, traffic_start:traffic_end] - node_start,
-                            "traffic_weights": batch["traffic_weights"][traffic_start:traffic_end],
-                        }
-                        graph_logits = logits[node_start:node_end]
-                        if bool(batch["graph_has_label"][graph_index].item()):
-                            graph_sample["label_partition"] = batch["label_partition"][node_start:node_end]
-                        loss, metrics = _soft_loss(
-                            graph_sample,
-                            graph_logits,
-                            alpha=alpha,
-                            target_balance=target_balance,
-                            lambda_balance=lambda_balance,
-                            lambda_sharpness=lambda_sharpness,
-                            lambda_cut=lambda_cut,
-                            min_cut_size=min_cut_size,
-                            temperature=epoch_temperature,
-                            lambda_supervised=lambda_supervised,
+                    optimizer.zero_grad(set_to_none=True)
+                    with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=amp_enabled):
+                        logits = model(
+                            batch["node_features"],
+                            batch["structural_edges_directed"],
+                            batch["traffic_edges_directed"],
+                            batch["traffic_weights_directed"],
+                            batch["structural_weights_directed"],
+                            edges_are_directed=True,
                         )
-                        batch_loss = batch_loss + loss
-                        batch_ratio += metrics["ratio"]
-                        batch_supervised_loss += metrics["supervised_loss"]
-                    batch_loss = batch_loss / max(int(batch["num_graphs"]), 1)
-                    batch_loss.backward()
+                        batch_loss = torch.zeros((), device=torch_device)
+                        batch_ratio = 0.0
+                        batch_supervised_loss = 0.0
+                        for graph_index, (node_start, node_end) in enumerate(batch["graph_node_slices"]):
+                            structural_start, structural_end = batch["graph_structural_edge_slices"][graph_index]
+                            traffic_start, traffic_end = batch["graph_traffic_edge_slices"][graph_index]
+                            graph_sample = {
+                                "structural_edges": batch["structural_edges"][:, structural_start:structural_end] - node_start,
+                                "traffic_edges": batch["traffic_edges"][:, traffic_start:traffic_end] - node_start,
+                                "traffic_weights": batch["traffic_weights"][traffic_start:traffic_end],
+                            }
+                            graph_logits = logits[node_start:node_end]
+                            if bool(batch["graph_has_label"][graph_index].item()):
+                                graph_sample["label_partition"] = batch["label_partition"][node_start:node_end]
+                            loss, metrics = _soft_loss(
+                                graph_sample,
+                                graph_logits,
+                                alpha=alpha,
+                                target_balance=target_balance,
+                                lambda_balance=lambda_balance,
+                                lambda_sharpness=lambda_sharpness,
+                                lambda_cut=lambda_cut,
+                                min_cut_size=min_cut_size,
+                                temperature=epoch_temperature,
+                                lambda_supervised=lambda_supervised,
+                            )
+                            batch_loss = batch_loss + loss
+                            batch_ratio += metrics["ratio"]
+                            batch_supervised_loss += metrics["supervised_loss"]
+                        batch_loss = batch_loss / max(int(batch["num_graphs"]), 1)
+                    scaler.scale(batch_loss).backward()
+                    scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                    optimizer.step()
+                    scaler.step(optimizer)
+                    scaler.update()
                     global_step += 1
                     running_loss += float(batch_loss.item())
                     batch_graph_count = max(int(batch["num_graphs"]), 1)
@@ -537,6 +557,8 @@ def main() -> None:
     parser.add_argument("--prefetch-factor", type=int, default=2)
     parser.add_argument("--eval-every", type=int, default=1)
     parser.add_argument("--eval-refine", action="store_true")
+    parser.add_argument("--amp", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--compile-model", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--no-rich", action="store_true")
     args = parser.parse_args()
 
@@ -576,6 +598,8 @@ def main() -> None:
         prefetch_factor=args.prefetch_factor,
         eval_every=args.eval_every,
         eval_refine=args.eval_refine,
+        amp=args.amp,
+        compile_model=args.compile_model,
     )
 
 
