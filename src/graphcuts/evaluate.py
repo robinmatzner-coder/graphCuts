@@ -20,6 +20,7 @@ def collect_model_records(
     inference_temperature: float = 1.0,
     measure_runtime: bool = False,
     max_samples: int | None = None,
+    decode_refine: bool = True,
 ) -> list[dict[str, float | int | str | None]]:
     model.eval()
     records: list[dict[str, float | int | str | None]] = []
@@ -44,6 +45,7 @@ def collect_model_records(
                 sample_on_device["traffic_edges"],
                 sample_on_device["traffic_weights"],
                 alpha=alpha,
+                refine=decode_refine,
             )
             elapsed_ms = (time.perf_counter() - started) * 1000.0 if started is not None else None
             record = {

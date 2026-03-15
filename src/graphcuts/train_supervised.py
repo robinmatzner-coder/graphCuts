@@ -36,9 +36,17 @@ def evaluate_supervised_model(
     alpha: float,
     device: torch.device,
     max_samples: int | None = None,
+    decode_refine: bool = True,
 ) -> dict[str, float | int]:
     labelled_samples = [sample for sample in samples if "label_ratio" in sample]
-    records = collect_model_records(model, labelled_samples, alpha=alpha, device=device, max_samples=max_samples)
+    records = collect_model_records(
+        model,
+        labelled_samples,
+        alpha=alpha,
+        device=device,
+        max_samples=max_samples,
+        decode_refine=decode_refine,
+    )
     return summarize_records(records)
 
 
@@ -66,6 +74,8 @@ def train_supervised_model(
     eval_max_samples: int | None = None,
     loader_workers: int | None = None,
     prefetch_factor: int = 2,
+    eval_every: int = 1,
+    eval_refine: bool = False,
 ) -> dict:
     set_seed(seed)
     torch_device = choose_device(device)
@@ -124,6 +134,8 @@ def train_supervised_model(
             "loader_workers": resolved_loader_workers,
             "prefetch_factor": prefetch_factor if resolved_loader_workers > 0 else None,
             "pin_memory": pin_memory_enabled,
+            "eval_every": eval_every,
+            "eval_refine": eval_refine,
             "dataset": {
                 "train_samples": len(train_samples),
                 "val_samples": len(val_samples),
@@ -144,6 +156,8 @@ def train_supervised_model(
             ("train labelled samples", len(train_samples)),
             ("val labelled samples", len(val_samples)),
             ("eval max samples", eval_max_samples if eval_max_samples is not None else "all"),
+            ("eval every", eval_every),
+            ("eval refine", eval_refine),
             ("loader workers", resolved_loader_workers),
             ("pin memory", pin_memory_enabled),
             ("checkpoint", checkpoint_path if checkpoint_path is not None else "disabled"),
@@ -208,68 +222,92 @@ def train_supervised_model(
                     if progress is not None and batch_task is not None:
                         progress.advance(batch_task)
 
-                metrics = evaluate_supervised_model(
-                    model,
-                    val_samples,
-                    alpha=alpha,
-                    device=torch_device,
-                    max_samples=eval_max_samples,
-                )
                 avg_loss = running_loss / max(batch_count, 1)
-                epoch_summary = {"epoch": epoch, "global_step": global_step, "train_loss": avg_loss, **metrics}
+                should_evaluate = epoch == epochs or (epoch % max(eval_every, 1) == 0)
+                epoch_summary = {
+                    "epoch": epoch,
+                    "global_step": global_step,
+                    "train_loss": avg_loss,
+                    "evaluated": should_evaluate,
+                }
+                if should_evaluate:
+                    metrics = evaluate_supervised_model(
+                        model,
+                        val_samples,
+                        alpha=alpha,
+                        device=torch_device,
+                        max_samples=eval_max_samples,
+                        decode_refine=eval_refine,
+                    )
+                    epoch_summary.update(metrics)
+                    log_wandb_metrics(
+                        wandb_run,
+                        {
+                            "epoch/epoch": epoch,
+                            "epoch/global_step": global_step,
+                            "epoch/train_loss": avg_loss,
+                            "epoch/val_decoded_ratio": metrics["decoded_ratio"],
+                            "epoch/val_label_ratio": metrics["label_ratio"],
+                            "epoch/val_regret": metrics["regret"],
+                            "epoch/val_local_search_steps": metrics["improvement_steps"],
+                        },
+                        step=global_step,
+                    )
+                    console.print(
+                        f"[epoch {epoch:>3}/{epochs}] train_loss={avg_loss:.6f} "
+                        f"val_decoded_ratio={metrics['decoded_ratio']:.6f} "
+                        f"val_label_ratio={metrics['label_ratio']:.6f} "
+                        f"val_regret={metrics['regret']:.6f} "
+                        f"val_local_search_steps={metrics['improvement_steps']:.3f}"
+                    )
+                    if float(metrics["regret"]) < best_regret:
+                        best_regret = float(metrics["regret"])
+                        best_metrics = metrics
+                        if checkpoint_path is not None:
+                            ensure_parent_dir(checkpoint_path)
+                            torch.save(
+                                {
+                                    "task": "supervised",
+                                    "model_state": model.state_dict(),
+                                    "model_config": {
+                                        "input_dim": train_samples[0]["node_features"].shape[1],
+                                        "hidden_dim": hidden_dim,
+                                        "num_layers": layers,
+                                        "dropout": dropout,
+                                    },
+                                    "training_config": {
+                                        "epochs": epochs,
+                                        "batch_size": batch_size,
+                                        "lr": lr,
+                                        "weight_decay": weight_decay,
+                                        "seed": seed,
+                                        "device": device,
+                                        "loader_workers": resolved_loader_workers,
+                                        "prefetch_factor": prefetch_factor,
+                                        "eval_every": eval_every,
+                                        "eval_refine": eval_refine,
+                                    },
+                                    "best_metrics": best_metrics,
+                                    "history": history + [epoch_summary],
+                                },
+                                checkpoint_path,
+                            )
+                else:
+                    log_wandb_metrics(
+                        wandb_run,
+                        {
+                            "epoch/epoch": epoch,
+                            "epoch/global_step": global_step,
+                            "epoch/train_loss": avg_loss,
+                        },
+                        step=global_step,
+                    )
+                    console.print(f"[epoch {epoch:>3}/{epochs}] train_loss={avg_loss:.6f} eval=skipped")
                 history.append(epoch_summary)
-                log_wandb_metrics(
-                    wandb_run,
-                    {
-                        "epoch/epoch": epoch,
-                        "epoch/global_step": global_step,
-                        "epoch/train_loss": avg_loss,
-                        "epoch/val_decoded_ratio": metrics["decoded_ratio"],
-                        "epoch/val_label_ratio": metrics["label_ratio"],
-                        "epoch/val_regret": metrics["regret"],
-                        "epoch/val_local_search_steps": metrics["improvement_steps"],
-                    },
-                    step=global_step,
-                )
-                console.print(
-                    f"[epoch {epoch:>3}/{epochs}] train_loss={avg_loss:.6f} "
-                    f"val_decoded_ratio={metrics['decoded_ratio']:.6f} "
-                    f"val_label_ratio={metrics['label_ratio']:.6f} "
-                    f"val_regret={metrics['regret']:.6f} "
-                    f"val_local_search_steps={metrics['improvement_steps']:.3f}"
-                )
                 if progress is not None and epoch_task is not None:
                     progress.advance(epoch_task)
                 if progress is not None and batch_task is not None:
                     progress.update(batch_task, visible=False)
-                if float(metrics["regret"]) < best_regret:
-                    best_regret = float(metrics["regret"])
-                    best_metrics = metrics
-                    if checkpoint_path is not None:
-                        ensure_parent_dir(checkpoint_path)
-                        torch.save(
-                            {
-                                "task": "supervised",
-                                "model_state": model.state_dict(),
-                                "model_config": {
-                                    "input_dim": train_samples[0]["node_features"].shape[1],
-                                    "hidden_dim": hidden_dim,
-                                    "num_layers": layers,
-                                    "dropout": dropout,
-                                },
-                                "training_config": {
-                                    "epochs": epochs,
-                                    "batch_size": batch_size,
-                                    "lr": lr,
-                                    "weight_decay": weight_decay,
-                                    "seed": seed,
-                                    "device": device,
-                                },
-                                "best_metrics": best_metrics,
-                                "history": history,
-                            },
-                            checkpoint_path,
-                        )
     finally:
         finish_wandb_run(
             wandb_run,
@@ -326,6 +364,8 @@ def main() -> None:
     parser.add_argument("--eval-max-samples", type=int, default=None)
     parser.add_argument("--loader-workers", type=int, default=None)
     parser.add_argument("--prefetch-factor", type=int, default=2)
+    parser.add_argument("--eval-every", type=int, default=1)
+    parser.add_argument("--eval-refine", action="store_true")
     parser.add_argument("--no-rich", action="store_true")
     args = parser.parse_args()
 
@@ -353,6 +393,8 @@ def main() -> None:
         eval_max_samples=args.eval_max_samples,
         loader_workers=args.loader_workers,
         prefetch_factor=args.prefetch_factor,
+        eval_every=args.eval_every,
+        eval_refine=args.eval_refine,
     )
 
 

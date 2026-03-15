@@ -81,6 +81,7 @@ def evaluate_soft_model(
     device: torch.device,
     inference_temperature: float = 1.0,
     max_samples: int | None = None,
+    decode_refine: bool = True,
 ) -> dict[str, float | int]:
     records = collect_model_records(
         model,
@@ -89,6 +90,7 @@ def evaluate_soft_model(
         device=device,
         inference_temperature=inference_temperature,
         max_samples=max_samples,
+        decode_refine=decode_refine,
     )
     return summarize_records(records)
 
@@ -127,6 +129,8 @@ def train_soft_model(
     eval_max_samples: int | None = None,
     loader_workers: int | None = None,
     prefetch_factor: int = 2,
+    eval_every: int = 1,
+    eval_refine: bool = False,
 ) -> dict:
     set_seed(seed)
     torch_device = choose_device(device)
@@ -198,6 +202,8 @@ def train_soft_model(
             "loader_workers": resolved_loader_workers,
             "prefetch_factor": prefetch_factor if resolved_loader_workers > 0 else None,
             "pin_memory": pin_memory_enabled,
+            "eval_every": eval_every,
+            "eval_refine": eval_refine,
             "dataset": {
                 "train_samples": len(train_samples),
                 "train_exact_labels": len(train_labelled_samples),
@@ -220,6 +226,8 @@ def train_soft_model(
             ("train exact labels", len(train_labelled_samples)),
             ("val samples", len(val_samples)),
             ("eval max samples", eval_max_samples if eval_max_samples is not None else "all"),
+            ("eval every", eval_every),
+            ("eval refine", eval_refine),
             ("loader workers", resolved_loader_workers),
             ("pin memory", pin_memory_enabled),
             ("temperature", temperature),
@@ -322,113 +330,145 @@ def train_soft_model(
                         progress.advance(batch_task)
 
                 scheduler.step()
-                train_metrics = evaluate_soft_model(
-                    model,
-                    train_labelled_samples,
-                    alpha=alpha,
-                    device=torch_device,
-                    inference_temperature=final_temperature,
-                    max_samples=eval_max_samples,
-                )
-                metrics = evaluate_soft_model(
-                    model,
-                    val_samples,
-                    alpha=alpha,
-                    device=torch_device,
-                    inference_temperature=final_temperature,
-                    max_samples=eval_max_samples,
-                )
                 avg_loss = running_loss / max(batch_count, 1)
                 avg_ratio = running_ratio / max(batch_count, 1)
                 avg_supervised_loss = running_supervised_loss / max(batch_count, 1)
+                should_evaluate = epoch == epochs or (epoch % max(eval_every, 1) == 0)
                 epoch_summary = {
                     "epoch": epoch,
                     "global_step": global_step,
                     "train_loss": avg_loss,
                     "train_soft_ratio": avg_ratio,
                     "train_supervised_aux": avg_supervised_loss,
-                    "train_decoded_ratio": train_metrics["decoded_ratio"],
-                    "train_label_ratio": train_metrics["label_ratio"],
-                    "train_regret": train_metrics["regret"],
-                    "train_local_search_steps": train_metrics["improvement_steps"],
                     "temperature": epoch_temperature,
                     "lr": optimizer.param_groups[0]["lr"],
-                    **metrics,
+                    "evaluated": should_evaluate,
                 }
+                if should_evaluate:
+                    train_metrics = evaluate_soft_model(
+                        model,
+                        train_labelled_samples,
+                        alpha=alpha,
+                        device=torch_device,
+                        inference_temperature=final_temperature,
+                        max_samples=eval_max_samples,
+                        decode_refine=eval_refine,
+                    )
+                    metrics = evaluate_soft_model(
+                        model,
+                        val_samples,
+                        alpha=alpha,
+                        device=torch_device,
+                        inference_temperature=final_temperature,
+                        max_samples=eval_max_samples,
+                        decode_refine=eval_refine,
+                    )
+                    epoch_summary.update(
+                        {
+                            "train_decoded_ratio": train_metrics["decoded_ratio"],
+                            "train_label_ratio": train_metrics["label_ratio"],
+                            "train_regret": train_metrics["regret"],
+                            "train_local_search_steps": train_metrics["improvement_steps"],
+                            **metrics,
+                        }
+                    )
+                    log_wandb_metrics(
+                        wandb_run,
+                        {
+                            "epoch/epoch": epoch,
+                            "epoch/global_step": global_step,
+                            "epoch/train_loss": avg_loss,
+                            "epoch/train_soft_ratio": avg_ratio,
+                            "epoch/train_supervised_aux": avg_supervised_loss,
+                            "epoch/train_decoded_ratio": train_metrics["decoded_ratio"],
+                            "epoch/train_label_ratio": train_metrics["label_ratio"],
+                            "epoch/train_regret": train_metrics["regret"],
+                            "epoch/train_local_search_steps": train_metrics["improvement_steps"],
+                            "epoch/temperature": epoch_temperature,
+                            "epoch/lr": optimizer.param_groups[0]["lr"],
+                            "epoch/val_decoded_ratio": metrics["decoded_ratio"],
+                            "epoch/val_label_ratio": metrics["label_ratio"],
+                            "epoch/val_regret": metrics["regret"],
+                            "epoch/val_local_search_steps": metrics["improvement_steps"],
+                        },
+                        step=global_step,
+                    )
+                    console.print(
+                        f"epoch={epoch:>3}/{epochs} step={global_step:>5} train_loss={avg_loss:.6f} "
+                        f"train_soft_ratio={avg_ratio:.6f} train_sup_aux={avg_supervised_loss:.6f} "
+                        f"train_regret={train_metrics['regret']:.6f} temp={epoch_temperature:.3f} "
+                        f"val_decoded_ratio={metrics['decoded_ratio']:.6f} "
+                        f"val_label_ratio={metrics['label_ratio']:.6f} "
+                        f"val_regret={metrics['regret']:.6f} "
+                        f"val_local_search_steps={metrics['improvement_steps']:.3f}"
+                    )
+                    selection_metric = float(metrics["regret"]) if not math.isnan(float(metrics["regret"])) else float(metrics["decoded_ratio"])
+                    if selection_metric < best_selection_metric:
+                        best_selection_metric = selection_metric
+                        best_metrics = metrics
+                        if checkpoint_path is not None:
+                            ensure_parent_dir(checkpoint_path)
+                            torch.save(
+                                {
+                                    "task": "soft",
+                                    "model_state": model.state_dict(),
+                                    "model_config": {
+                                        "input_dim": train_samples[0]["node_features"].shape[1],
+                                        "hidden_dim": hidden_dim,
+                                        "num_layers": layers,
+                                        "dropout": dropout,
+                                    },
+                                    "training_config": {
+                                        "epochs": epochs,
+                                        "batch_size": batch_size,
+                                        "lr": lr,
+                                        "weight_decay": weight_decay,
+                                        "seed": seed,
+                                        "device": device,
+                                        "target_balance": target_balance,
+                                        "lambda_balance": lambda_balance,
+                                        "lambda_sharpness": lambda_sharpness,
+                                        "lambda_cut": lambda_cut,
+                                        "min_cut_size": min_cut_size,
+                                        "temperature": temperature,
+                                        "temperature_end": temperature_end,
+                                        "inference_temperature": final_temperature,
+                                        "lambda_supervised": lambda_supervised,
+                                        "init_checkpoint": str(init_checkpoint) if init_checkpoint is not None else None,
+                                        "loader_workers": resolved_loader_workers,
+                                        "prefetch_factor": prefetch_factor,
+                                        "eval_every": eval_every,
+                                        "eval_refine": eval_refine,
+                                    },
+                                    "best_metrics": best_metrics,
+                                    "history": history + [epoch_summary],
+                                },
+                                checkpoint_path,
+                            )
+                else:
+                    log_wandb_metrics(
+                        wandb_run,
+                        {
+                            "epoch/epoch": epoch,
+                            "epoch/global_step": global_step,
+                            "epoch/train_loss": avg_loss,
+                            "epoch/train_soft_ratio": avg_ratio,
+                            "epoch/train_supervised_aux": avg_supervised_loss,
+                            "epoch/temperature": epoch_temperature,
+                            "epoch/lr": optimizer.param_groups[0]["lr"],
+                        },
+                        step=global_step,
+                    )
+                    console.print(
+                        f"epoch={epoch:>3}/{epochs} step={global_step:>5} train_loss={avg_loss:.6f} "
+                        f"train_soft_ratio={avg_ratio:.6f} train_sup_aux={avg_supervised_loss:.6f} "
+                        f"temp={epoch_temperature:.3f} eval=skipped"
+                    )
                 history.append(epoch_summary)
-                log_wandb_metrics(
-                    wandb_run,
-                    {
-                        "epoch/epoch": epoch,
-                        "epoch/global_step": global_step,
-                        "epoch/train_loss": avg_loss,
-                        "epoch/train_soft_ratio": avg_ratio,
-                        "epoch/train_supervised_aux": avg_supervised_loss,
-                        "epoch/train_decoded_ratio": train_metrics["decoded_ratio"],
-                        "epoch/train_label_ratio": train_metrics["label_ratio"],
-                        "epoch/train_regret": train_metrics["regret"],
-                        "epoch/train_local_search_steps": train_metrics["improvement_steps"],
-                        "epoch/temperature": epoch_temperature,
-                        "epoch/lr": optimizer.param_groups[0]["lr"],
-                        "epoch/val_decoded_ratio": metrics["decoded_ratio"],
-                        "epoch/val_label_ratio": metrics["label_ratio"],
-                        "epoch/val_regret": metrics["regret"],
-                        "epoch/val_local_search_steps": metrics["improvement_steps"],
-                    },
-                    step=global_step,
-                )
-                console.print(
-                    f"epoch={epoch:>3}/{epochs} step={global_step:>5} train_loss={avg_loss:.6f} "
-                    f"train_soft_ratio={avg_ratio:.6f} train_sup_aux={avg_supervised_loss:.6f} "
-                    f"train_regret={train_metrics['regret']:.6f} temp={epoch_temperature:.3f} "
-                    f"val_decoded_ratio={metrics['decoded_ratio']:.6f} "
-                    f"val_label_ratio={metrics['label_ratio']:.6f} "
-                    f"val_regret={metrics['regret']:.6f} "
-                    f"val_local_search_steps={metrics['improvement_steps']:.3f}"
-                )
                 if progress is not None and epoch_task is not None:
                     progress.advance(epoch_task)
                 if progress is not None and batch_task is not None:
                     progress.update(batch_task, visible=False)
-                selection_metric = float(metrics["regret"]) if not math.isnan(float(metrics["regret"])) else float(metrics["decoded_ratio"])
-                if selection_metric < best_selection_metric:
-                    best_selection_metric = selection_metric
-                    best_metrics = metrics
-                    if checkpoint_path is not None:
-                        ensure_parent_dir(checkpoint_path)
-                        torch.save(
-                            {
-                                "task": "soft",
-                                "model_state": model.state_dict(),
-                                "model_config": {
-                                    "input_dim": train_samples[0]["node_features"].shape[1],
-                                    "hidden_dim": hidden_dim,
-                                    "num_layers": layers,
-                                    "dropout": dropout,
-                                },
-                                "training_config": {
-                                    "epochs": epochs,
-                                    "batch_size": batch_size,
-                                    "lr": lr,
-                                    "weight_decay": weight_decay,
-                                    "seed": seed,
-                                    "device": device,
-                                    "target_balance": target_balance,
-                                    "lambda_balance": lambda_balance,
-                                    "lambda_sharpness": lambda_sharpness,
-                                    "lambda_cut": lambda_cut,
-                                    "min_cut_size": min_cut_size,
-                                    "temperature": temperature,
-                                    "temperature_end": temperature_end,
-                                    "inference_temperature": final_temperature,
-                                    "lambda_supervised": lambda_supervised,
-                                    "init_checkpoint": str(init_checkpoint) if init_checkpoint is not None else None,
-                                },
-                                "best_metrics": best_metrics,
-                                "history": history,
-                            },
-                            checkpoint_path,
-                        )
     finally:
         finish_wandb_run(
             wandb_run,
@@ -495,6 +535,8 @@ def main() -> None:
     parser.add_argument("--eval-max-samples", type=int, default=None)
     parser.add_argument("--loader-workers", type=int, default=None)
     parser.add_argument("--prefetch-factor", type=int, default=2)
+    parser.add_argument("--eval-every", type=int, default=1)
+    parser.add_argument("--eval-refine", action="store_true")
     parser.add_argument("--no-rich", action="store_true")
     args = parser.parse_args()
 
@@ -532,6 +574,8 @@ def main() -> None:
         eval_max_samples=args.eval_max_samples,
         loader_workers=args.loader_workers,
         prefetch_factor=args.prefetch_factor,
+        eval_every=args.eval_every,
+        eval_refine=args.eval_refine,
     )
 
 
