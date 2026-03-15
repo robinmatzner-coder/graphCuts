@@ -12,7 +12,7 @@ from graphcuts.cli import create_console, create_progress, print_key_value_table
 from graphcuts.data import GraphSampleDataset, collate_graph_batch, load_dataset_bundle
 from graphcuts.evaluate import collect_model_records, summarize_records
 from graphcuts.models import DualChannelMPNN
-from graphcuts.utils import choose_device, ensure_parent_dir, move_sample_to_device, set_seed
+from graphcuts.utils import choose_device, configure_dataloader, ensure_parent_dir, move_sample_to_device, set_seed
 from graphcuts.wandb_utils import finish_wandb_run, init_wandb_run, log_wandb_metrics
 
 try:
@@ -64,6 +64,8 @@ def train_supervised_model(
     wandb_group: str | None = None,
     wandb_tags: list[str] | None = None,
     eval_max_samples: int | None = None,
+    loader_workers: int | None = None,
+    prefetch_factor: int = 2,
 ) -> dict:
     set_seed(seed)
     torch_device = choose_device(device)
@@ -82,7 +84,19 @@ def train_supervised_model(
         dropout=dropout,
     ).to(torch_device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-    loader = DataLoader(GraphSampleDataset(train_samples), batch_size=batch_size, shuffle=True, collate_fn=collate_graph_batch)
+    resolved_loader_workers, loader_kwargs = configure_dataloader(
+        torch_device,
+        requested_workers=loader_workers,
+        prefetch_factor=prefetch_factor,
+    )
+    pin_memory_enabled = bool(loader_kwargs.get("pin_memory", False))
+    loader = DataLoader(
+        GraphSampleDataset(train_samples),
+        batch_size=batch_size,
+        shuffle=True,
+        collate_fn=collate_graph_batch,
+        **loader_kwargs,
+    )
 
     history: list[dict[str, float | int]] = []
     best_regret = float("inf")
@@ -107,6 +121,9 @@ def train_supervised_model(
             "weight_decay": weight_decay,
             "seed": seed,
             "device": device,
+            "loader_workers": resolved_loader_workers,
+            "prefetch_factor": prefetch_factor if resolved_loader_workers > 0 else None,
+            "pin_memory": pin_memory_enabled,
             "dataset": {
                 "train_samples": len(train_samples),
                 "val_samples": len(val_samples),
@@ -127,6 +144,8 @@ def train_supervised_model(
             ("train labelled samples", len(train_samples)),
             ("val labelled samples", len(val_samples)),
             ("eval max samples", eval_max_samples if eval_max_samples is not None else "all"),
+            ("loader workers", resolved_loader_workers),
+            ("pin memory", pin_memory_enabled),
             ("checkpoint", checkpoint_path if checkpoint_path is not None else "disabled"),
         ],
         use_rich=use_rich,
@@ -153,7 +172,7 @@ def train_supervised_model(
                     batch_iterator = loader
 
                 for batch in batch_iterator:
-                    batch = move_sample_to_device(batch, torch_device)
+                    batch = move_sample_to_device(batch, torch_device, non_blocking=pin_memory_enabled)
                     optimizer.zero_grad()
                     logits = model(
                         batch["node_features"],
@@ -305,6 +324,8 @@ def main() -> None:
     parser.add_argument("--wandb-group", type=str, default=None)
     parser.add_argument("--wandb-tags", nargs="*", default=None)
     parser.add_argument("--eval-max-samples", type=int, default=None)
+    parser.add_argument("--loader-workers", type=int, default=None)
+    parser.add_argument("--prefetch-factor", type=int, default=2)
     parser.add_argument("--no-rich", action="store_true")
     args = parser.parse_args()
 
@@ -330,6 +351,8 @@ def main() -> None:
         wandb_group=args.wandb_group,
         wandb_tags=args.wandb_tags,
         eval_max_samples=args.eval_max_samples,
+        loader_workers=args.loader_workers,
+        prefetch_factor=args.prefetch_factor,
     )
 
 
