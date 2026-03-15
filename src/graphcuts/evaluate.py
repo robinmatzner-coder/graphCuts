@@ -6,6 +6,7 @@ import time
 
 import torch
 
+from graphcuts.data import ensure_sample_precomputed
 from graphcuts.models import DualChannelMPNN
 from graphcuts.objectives import decode_sweep_cut
 from graphcuts.utils import move_sample_to_device
@@ -25,13 +26,16 @@ def collect_model_records(
     eval_samples = samples if max_samples is None else samples[:max_samples]
     with torch.no_grad():
         for sample_index, sample in enumerate(eval_samples):
+            sample = ensure_sample_precomputed(sample)
             sample_on_device = move_sample_to_device(sample, device)
             started = time.perf_counter() if measure_runtime else None
             logits = model(
                 sample_on_device["node_features"],
-                sample_on_device["structural_edges"],
-                sample_on_device["traffic_edges"],
-                sample_on_device["traffic_weights"],
+                sample_on_device["structural_edges_directed"],
+                sample_on_device["traffic_edges_directed"],
+                sample_on_device["traffic_weights_directed"],
+                sample_on_device["structural_weights_directed"],
+                edges_are_directed=True,
             )
             probabilities = torch.sigmoid(logits / inference_temperature)
             decoded = decode_sweep_cut(

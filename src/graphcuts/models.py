@@ -3,6 +3,8 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+from graphcuts.utils import to_directed_edges
+
 
 class MLP(nn.Module):
     def __init__(self, input_dim: int, hidden_dim: int, output_dim: int, dropout: float = 0.0) -> None:
@@ -16,15 +18,6 @@ class MLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
-
-
-def _to_directed(edge_index: torch.Tensor, edge_weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    reverse = torch.stack([edge_index[1], edge_index[0]], dim=0)
-    directed_edges = torch.cat([edge_index, reverse], dim=1)
-    directed_weights = torch.cat([edge_weight, edge_weight], dim=0)
-    return directed_edges, directed_weights
-
-
 class DualMessageLayer(nn.Module):
     def __init__(self, hidden_dim: int, dropout: float = 0.0) -> None:
         super().__init__()
@@ -97,11 +90,16 @@ class DualChannelMPNN(nn.Module):
         structural_edges: torch.Tensor,
         traffic_edges: torch.Tensor,
         traffic_weights: torch.Tensor,
+        structural_weights: torch.Tensor | None = None,
+        *,
+        edges_are_directed: bool = False,
     ) -> torch.Tensor:
         hidden = self.encoder(node_features)
-        structural_weights = torch.ones(structural_edges.shape[1], device=node_features.device, dtype=node_features.dtype)
-        structural_edges, structural_weights = _to_directed(structural_edges, structural_weights)
-        traffic_edges, traffic_weights = _to_directed(traffic_edges, traffic_weights)
+        if structural_weights is None:
+            structural_weights = torch.ones(structural_edges.shape[1], device=node_features.device, dtype=node_features.dtype)
+        if not edges_are_directed:
+            structural_edges, structural_weights = to_directed_edges(structural_edges, structural_weights)
+            traffic_edges, traffic_weights = to_directed_edges(traffic_edges, traffic_weights)
         for layer in self.layers:
             hidden = layer(hidden, structural_edges, structural_weights, traffic_edges, traffic_weights)
         return self.output_head(hidden).squeeze(-1)

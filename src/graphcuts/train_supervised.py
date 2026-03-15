@@ -157,9 +157,11 @@ def train_supervised_model(
                     optimizer.zero_grad()
                     logits = model(
                         batch["node_features"],
-                        batch["structural_edges"],
-                        batch["traffic_edges"],
-                        batch["traffic_weights"],
+                        batch["structural_edges_directed"],
+                        batch["traffic_edges_directed"],
+                        batch["traffic_weights_directed"],
+                        batch["structural_weights_directed"],
+                        edges_are_directed=True,
                     )
                     batch_loss = torch.zeros((), device=torch_device)
                     for graph_index, (node_start, node_end) in enumerate(batch["graph_node_slices"]):

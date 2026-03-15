@@ -15,7 +15,7 @@ import torch
 from torch.utils.data import Dataset
 
 from graphcuts.exact import ExactSolverConfig, brute_force_exact_limiting_cut
-from graphcuts.utils import ensure_parent_dir
+from graphcuts.utils import ensure_parent_dir, to_directed_edges
 
 
 GRAPH_FAMILIES = [
@@ -45,7 +45,20 @@ class GraphSampleDataset(Dataset):
         return len(self.samples)
 
     def __getitem__(self, index: int) -> dict:
-        return self.samples[index]
+        return ensure_sample_precomputed(self.samples[index])
+
+
+def ensure_sample_precomputed(sample: dict) -> dict:
+    if "structural_edges_directed" not in sample or "structural_weights_directed" not in sample:
+        structural_weights = torch.ones(sample["structural_edges"].shape[1], dtype=torch.float32)
+        structural_edges_directed, structural_weights_directed = to_directed_edges(sample["structural_edges"], structural_weights)
+        sample["structural_edges_directed"] = structural_edges_directed
+        sample["structural_weights_directed"] = structural_weights_directed
+    if "traffic_edges_directed" not in sample or "traffic_weights_directed" not in sample:
+        traffic_edges_directed, traffic_weights_directed = to_directed_edges(sample["traffic_edges"], sample["traffic_weights"])
+        sample["traffic_edges_directed"] = traffic_edges_directed
+        sample["traffic_weights_directed"] = traffic_weights_directed
+    return sample
 
 
 def collate_graph_batch(batch: list[dict]) -> dict:
@@ -54,8 +67,12 @@ def collate_graph_batch(batch: list[dict]) -> dict:
 
     node_features: list[torch.Tensor] = []
     structural_edges: list[torch.Tensor] = []
+    structural_edges_directed: list[torch.Tensor] = []
+    structural_weights_directed: list[torch.Tensor] = []
     traffic_edges: list[torch.Tensor] = []
+    traffic_edges_directed: list[torch.Tensor] = []
     traffic_weights: list[torch.Tensor] = []
+    traffic_weights_directed: list[torch.Tensor] = []
     label_partitions: list[torch.Tensor] = []
     graph_node_slices: list[tuple[int, int]] = []
     graph_structural_edge_slices: list[tuple[int, int]] = []
@@ -66,15 +83,24 @@ def collate_graph_batch(batch: list[dict]) -> dict:
     structural_edge_offset = 0
     traffic_edge_offset = 0
     for sample in batch:
+        sample = ensure_sample_precomputed(sample)
         num_nodes = int(sample["num_nodes"])
         sample_structural_edges = sample["structural_edges"]
+        sample_structural_edges_directed = sample["structural_edges_directed"]
+        sample_structural_weights_directed = sample["structural_weights_directed"]
         sample_traffic_edges = sample["traffic_edges"]
+        sample_traffic_edges_directed = sample["traffic_edges_directed"]
         sample_traffic_weights = sample["traffic_weights"]
+        sample_traffic_weights_directed = sample["traffic_weights_directed"]
 
         node_features.append(sample["node_features"])
         structural_edges.append(sample_structural_edges + node_offset)
+        structural_edges_directed.append(sample_structural_edges_directed + node_offset)
+        structural_weights_directed.append(sample_structural_weights_directed)
         traffic_edges.append(sample_traffic_edges + node_offset)
+        traffic_edges_directed.append(sample_traffic_edges_directed + node_offset)
         traffic_weights.append(sample_traffic_weights)
+        traffic_weights_directed.append(sample_traffic_weights_directed)
         graph_node_slices.append((node_offset, node_offset + num_nodes))
         graph_structural_edge_slices.append(
             (
@@ -103,8 +129,12 @@ def collate_graph_batch(batch: list[dict]) -> dict:
         "num_graphs": len(batch),
         "node_features": torch.cat(node_features, dim=0),
         "structural_edges": torch.cat(structural_edges, dim=1),
+        "structural_edges_directed": torch.cat(structural_edges_directed, dim=1),
+        "structural_weights_directed": torch.cat(structural_weights_directed, dim=0),
         "traffic_edges": torch.cat(traffic_edges, dim=1),
+        "traffic_edges_directed": torch.cat(traffic_edges_directed, dim=1),
         "traffic_weights": torch.cat(traffic_weights, dim=0),
+        "traffic_weights_directed": torch.cat(traffic_weights_directed, dim=0),
         "label_partition": torch.cat(label_partitions, dim=0),
         "graph_has_label": torch.tensor(graph_has_label, dtype=torch.bool),
         "graph_node_slices": graph_node_slices,
