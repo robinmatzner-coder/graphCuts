@@ -18,11 +18,13 @@ def collect_model_records(
     device: torch.device,
     inference_temperature: float = 1.0,
     measure_runtime: bool = False,
+    max_samples: int | None = None,
 ) -> list[dict[str, float | int | str | None]]:
     model.eval()
     records: list[dict[str, float | int | str | None]] = []
+    eval_samples = samples if max_samples is None else samples[:max_samples]
     with torch.no_grad():
-        for sample_index, sample in enumerate(samples):
+        for sample_index, sample in enumerate(eval_samples):
             sample_on_device = move_sample_to_device(sample, device)
             started = time.perf_counter() if measure_runtime else None
             logits = model(

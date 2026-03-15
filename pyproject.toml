@@ -20,6 +20,9 @@ dependencies = [
 ray = [
   "ray>=2.20",
 ]
+wandb = [
+  "wandb>=0.17",
+]
 
 [tool.setuptools]
 package-dir = {"" = "src"}

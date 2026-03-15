@@ -10,3 +10,4 @@ dist/
 data/
 checkpoints/
 artifacts/
+wandb/

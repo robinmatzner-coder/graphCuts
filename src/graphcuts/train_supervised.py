@@ -13,6 +13,7 @@ from graphcuts.data import GraphSampleDataset, load_dataset_bundle
 from graphcuts.evaluate import collect_model_records, summarize_records
 from graphcuts.models import DualChannelMPNN
 from graphcuts.utils import choose_device, ensure_parent_dir, move_sample_to_device, set_seed
+from graphcuts.wandb_utils import finish_wandb_run, init_wandb_run, log_wandb_metrics
 
 try:
     from tqdm import tqdm
@@ -38,9 +39,10 @@ def evaluate_supervised_model(
     samples: list[dict],
     alpha: float,
     device: torch.device,
+    max_samples: int | None = None,
 ) -> dict[str, float | int]:
     labelled_samples = [sample for sample in samples if "label_ratio" in sample]
-    records = collect_model_records(model, labelled_samples, alpha=alpha, device=device)
+    records = collect_model_records(model, labelled_samples, alpha=alpha, device=device, max_samples=max_samples)
     return summarize_records(records)
 
 
@@ -59,6 +61,13 @@ def train_supervised_model(
     checkpoint: str | Path | None = None,
     history_output: str | Path | None = None,
     use_rich: bool = True,
+    wandb_enabled: bool = False,
+    wandb_project: str | None = None,
+    wandb_entity: str | None = None,
+    wandb_run_name: str | None = None,
+    wandb_group: str | None = None,
+    wandb_tags: list[str] | None = None,
+    eval_max_samples: int | None = None,
 ) -> dict:
     set_seed(seed)
     torch_device = choose_device(device)
@@ -83,6 +92,34 @@ def train_supervised_model(
     best_regret = float("inf")
     best_metrics: dict[str, float | int] | None = None
     checkpoint_path = Path(checkpoint) if checkpoint is not None else None
+    global_step = 0
+    wandb_run = init_wandb_run(
+        enabled=wandb_enabled,
+        project=wandb_project,
+        entity=wandb_entity,
+        run_name=wandb_run_name,
+        group=wandb_group,
+        tags=wandb_tags,
+        config={
+            "task": "supervised",
+            "epochs": epochs,
+            "batch_size": batch_size,
+            "hidden_dim": hidden_dim,
+            "layers": layers,
+            "dropout": dropout,
+            "lr": lr,
+            "weight_decay": weight_decay,
+            "seed": seed,
+            "device": device,
+            "dataset": {
+                "train_samples": len(train_samples),
+                "val_samples": len(val_samples),
+                "alpha": alpha,
+                "split": bundle["metadata"]["split"],
+                "eval_max_samples": eval_max_samples,
+            },
+        },
+    )
 
     print_key_value_table(
         console,
@@ -93,94 +130,133 @@ def train_supervised_model(
             ("batch size", batch_size),
             ("train labelled samples", len(train_samples)),
             ("val labelled samples", len(val_samples)),
+            ("eval max samples", eval_max_samples if eval_max_samples is not None else "all"),
             ("checkpoint", checkpoint_path if checkpoint_path is not None else "disabled"),
         ],
         use_rich=use_rich,
     )
 
-    with create_progress(console, use_rich=use_rich) as progress:
-        epoch_task = batch_task = None
-        if progress is not None:
-            epoch_task = progress.add_task("Epochs", total=epochs)
-            batch_task = progress.add_task("Batches", total=len(loader), visible=False)
+    try:
+        with create_progress(console, use_rich=use_rich) as progress:
+            epoch_task = batch_task = None
+            if progress is not None:
+                epoch_task = progress.add_task("Epochs", total=epochs)
+                batch_task = progress.add_task("Batches", total=len(loader), visible=False)
 
-        for epoch in range(1, epochs + 1):
-            model.train()
-            running_loss = 0.0
-            batch_count = 0
-            if progress is not None and epoch_task is not None and batch_task is not None:
-                progress.update(epoch_task, description=f"Epochs ({epoch}/{epochs})")
-                progress.reset(batch_task, total=len(loader), completed=0, visible=True, description=f"Epoch {epoch} batches")
-                batch_iterator = loader
-            elif tqdm is not None:
-                batch_iterator = tqdm(loader, desc=f"epoch {epoch}/{epochs}", leave=False)
-            else:
-                batch_iterator = loader
+            for epoch in range(1, epochs + 1):
+                model.train()
+                running_loss = 0.0
+                batch_count = 0
+                if progress is not None and epoch_task is not None and batch_task is not None:
+                    progress.update(epoch_task, description=f"Epochs ({epoch}/{epochs})")
+                    progress.reset(batch_task, total=len(loader), completed=0, visible=True, description=f"Epoch {epoch} batches")
+                    batch_iterator = loader
+                elif tqdm is not None:
+                    batch_iterator = tqdm(loader, desc=f"epoch {epoch}/{epochs}", leave=False)
+                else:
+                    batch_iterator = loader
 
-            for batch in batch_iterator:
-                optimizer.zero_grad()
-                batch_loss = torch.zeros((), device=torch_device)
-                for sample in batch:
-                    sample = move_sample_to_device(sample, torch_device)
-                    logits = model(
-                        sample["node_features"],
-                        sample["structural_edges"],
-                        sample["traffic_edges"],
-                        sample["traffic_weights"],
-                    )
-                    batch_loss = batch_loss + _supervised_loss(logits, sample["label_partition"])
-                batch_loss = batch_loss / max(len(batch), 1)
-                batch_loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                optimizer.step()
-                running_loss += float(batch_loss.item())
-                batch_count += 1
-                if progress is not None and batch_task is not None:
-                    progress.advance(batch_task)
-
-            metrics = evaluate_supervised_model(model, val_samples, alpha=alpha, device=torch_device)
-            avg_loss = running_loss / max(batch_count, 1)
-            epoch_summary = {"epoch": epoch, "train_loss": avg_loss, **metrics}
-            history.append(epoch_summary)
-            console.print(
-                f"[epoch {epoch:>3}/{epochs}] train_loss={avg_loss:.6f} "
-                f"val_decoded_ratio={metrics['decoded_ratio']:.6f} "
-                f"val_label_ratio={metrics['label_ratio']:.6f} "
-                f"val_regret={metrics['regret']:.6f} "
-                f"val_local_search_steps={metrics['improvement_steps']:.3f}"
-            )
-            if progress is not None and epoch_task is not None:
-                progress.advance(epoch_task)
-            if progress is not None and batch_task is not None:
-                progress.update(batch_task, visible=False)
-            if float(metrics["regret"]) < best_regret:
-                best_regret = float(metrics["regret"])
-                best_metrics = metrics
-                if checkpoint_path is not None:
-                    ensure_parent_dir(checkpoint_path)
-                    torch.save(
+                for batch in batch_iterator:
+                    optimizer.zero_grad()
+                    batch_loss = torch.zeros((), device=torch_device)
+                    for sample in batch:
+                        sample = move_sample_to_device(sample, torch_device)
+                        logits = model(
+                            sample["node_features"],
+                            sample["structural_edges"],
+                            sample["traffic_edges"],
+                            sample["traffic_weights"],
+                        )
+                        batch_loss = batch_loss + _supervised_loss(logits, sample["label_partition"])
+                    batch_loss = batch_loss / max(len(batch), 1)
+                    batch_loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                    optimizer.step()
+                    global_step += 1
+                    running_loss += float(batch_loss.item())
+                    batch_count += 1
+                    log_wandb_metrics(
+                        wandb_run,
                         {
-                            "task": "supervised",
-                            "model_state": model.state_dict(),
-                            "model_config": {
-                                "input_dim": train_samples[0]["node_features"].shape[1],
-                                "hidden_dim": hidden_dim,
-                                "num_layers": layers,
-                                "dropout": dropout,
-                            },
-                            "training_config": {
-                                "epochs": epochs,
-                                "batch_size": batch_size,
-                                "lr": lr,
-                                "weight_decay": weight_decay,
-                                "seed": seed,
-                                "device": device,
-                            },
-                            "best_metrics": best_metrics,
-                            "history": history,
+                            "batch/loss": float(batch_loss.item()),
+                            "batch/epoch": epoch,
+                            "batch/lr": optimizer.param_groups[0]["lr"],
                         },
-                        checkpoint_path,
+                        step=global_step,
                     )
+                    if progress is not None and batch_task is not None:
+                        progress.advance(batch_task)
+
+                metrics = evaluate_supervised_model(
+                    model,
+                    val_samples,
+                    alpha=alpha,
+                    device=torch_device,
+                    max_samples=eval_max_samples,
+                )
+                avg_loss = running_loss / max(batch_count, 1)
+                epoch_summary = {"epoch": epoch, "global_step": global_step, "train_loss": avg_loss, **metrics}
+                history.append(epoch_summary)
+                log_wandb_metrics(
+                    wandb_run,
+                    {
+                        "epoch/epoch": epoch,
+                        "epoch/global_step": global_step,
+                        "epoch/train_loss": avg_loss,
+                        "epoch/val_decoded_ratio": metrics["decoded_ratio"],
+                        "epoch/val_label_ratio": metrics["label_ratio"],
+                        "epoch/val_regret": metrics["regret"],
+                        "epoch/val_local_search_steps": metrics["improvement_steps"],
+                    },
+                    step=global_step,
+                )
+                console.print(
+                    f"[epoch {epoch:>3}/{epochs}] train_loss={avg_loss:.6f} "
+                    f"val_decoded_ratio={metrics['decoded_ratio']:.6f} "
+                    f"val_label_ratio={metrics['label_ratio']:.6f} "
+                    f"val_regret={metrics['regret']:.6f} "
+                    f"val_local_search_steps={metrics['improvement_steps']:.3f}"
+                )
+                if progress is not None and epoch_task is not None:
+                    progress.advance(epoch_task)
+                if progress is not None and batch_task is not None:
+                    progress.update(batch_task, visible=False)
+                if float(metrics["regret"]) < best_regret:
+                    best_regret = float(metrics["regret"])
+                    best_metrics = metrics
+                    if checkpoint_path is not None:
+                        ensure_parent_dir(checkpoint_path)
+                        torch.save(
+                            {
+                                "task": "supervised",
+                                "model_state": model.state_dict(),
+                                "model_config": {
+                                    "input_dim": train_samples[0]["node_features"].shape[1],
+                                    "hidden_dim": hidden_dim,
+                                    "num_layers": layers,
+                                    "dropout": dropout,
+                                },
+                                "training_config": {
+                                    "epochs": epochs,
+                                    "batch_size": batch_size,
+                                    "lr": lr,
+                                    "weight_decay": weight_decay,
+                                    "seed": seed,
+                                    "device": device,
+                                },
+                                "best_metrics": best_metrics,
+                                "history": history,
+                            },
+                            checkpoint_path,
+                        )
+    finally:
+        finish_wandb_run(
+            wandb_run,
+            summary={
+                "best_metrics": best_metrics,
+                "checkpoint": str(checkpoint_path) if checkpoint_path is not None else None,
+            },
+        )
 
     result = {
         "history": history,
@@ -220,6 +296,13 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--checkpoint", type=Path, default=Path("checkpoints/supervised.pt"))
     parser.add_argument("--history-output", type=Path, default=None)
+    parser.add_argument("--wandb", action="store_true")
+    parser.add_argument("--wandb-project", type=str, default=None)
+    parser.add_argument("--wandb-entity", type=str, default=None)
+    parser.add_argument("--wandb-run-name", type=str, default=None)
+    parser.add_argument("--wandb-group", type=str, default=None)
+    parser.add_argument("--wandb-tags", nargs="*", default=None)
+    parser.add_argument("--eval-max-samples", type=int, default=None)
     parser.add_argument("--no-rich", action="store_true")
     args = parser.parse_args()
 
@@ -238,6 +321,13 @@ def main() -> None:
         checkpoint=args.checkpoint,
         history_output=args.history_output,
         use_rich=not args.no_rich,
+        wandb_enabled=args.wandb,
+        wandb_project=args.wandb_project,
+        wandb_entity=args.wandb_entity,
+        wandb_run_name=args.wandb_run_name,
+        wandb_group=args.wandb_group,
+        wandb_tags=args.wandb_tags,
+        eval_max_samples=args.eval_max_samples,
     )
 
 

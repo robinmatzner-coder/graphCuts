@@ -80,6 +80,20 @@ Train the soft differentiable learner:
 python scripts/train_soft.py --dataset data/processed/dataset.pt --epochs 40 --device auto
 ```
 
+Both trainers support optional Weights & Biases logging. Install it with `pip install -e .[wandb]` and then pass `--wandb` plus your preferred metadata. Batch metrics are logged on every optimizer step, and epoch summaries are logged alongside them:
+
+```bash
+python scripts/train_soft.py \
+  --dataset data/processed/dataset.pt \
+  --epochs 40 \
+  --eval-max-samples 64 \
+  --wandb \
+  --wandb-project graphcuts \
+  --wandb-run-name soft-baseline
+```
+
+For faster large runs, both trainers also support `--eval-max-samples` so epoch-time evaluation only checks a prefix of the labelled train/validation splits instead of the full split.
+
 The soft trainer also supports optional warm starts, temperature schedules, and supervised auxiliary loss on exact-labelled samples:
 
 ```bash

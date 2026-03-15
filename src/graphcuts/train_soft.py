@@ -20,6 +20,7 @@ from graphcuts.objectives import (
     soft_limiting_cut,
 )
 from graphcuts.utils import choose_device, ensure_parent_dir, move_sample_to_device, set_seed
+from graphcuts.wandb_utils import finish_wandb_run, init_wandb_run, log_wandb_metrics
 
 try:
     from tqdm import tqdm
@@ -83,6 +84,7 @@ def evaluate_soft_model(
     alpha: float,
     device: torch.device,
     inference_temperature: float = 1.0,
+    max_samples: int | None = None,
 ) -> dict[str, float | int]:
     records = collect_model_records(
         model,
@@ -90,6 +92,7 @@ def evaluate_soft_model(
         alpha=alpha,
         device=device,
         inference_temperature=inference_temperature,
+        max_samples=max_samples,
     )
     return summarize_records(records)
 
@@ -119,6 +122,13 @@ def train_soft_model(
     lambda_supervised: float = 0.0,
     init_checkpoint: str | Path | None = None,
     use_rich: bool = True,
+    wandb_enabled: bool = False,
+    wandb_project: str | None = None,
+    wandb_entity: str | None = None,
+    wandb_run_name: str | None = None,
+    wandb_group: str | None = None,
+    wandb_tags: list[str] | None = None,
+    eval_max_samples: int | None = None,
 ) -> dict:
     set_seed(seed)
     torch_device = choose_device(device)
@@ -147,6 +157,44 @@ def train_soft_model(
     checkpoint_path = Path(checkpoint) if checkpoint is not None else None
     final_temperature = inference_temperature if inference_temperature is not None else (temperature_end if temperature_end is not None else temperature)
     global_step = 0
+    wandb_run = init_wandb_run(
+        enabled=wandb_enabled,
+        project=wandb_project,
+        entity=wandb_entity,
+        run_name=wandb_run_name,
+        group=wandb_group,
+        tags=wandb_tags,
+        config={
+            "task": "soft",
+            "epochs": epochs,
+            "batch_size": batch_size,
+            "hidden_dim": hidden_dim,
+            "layers": layers,
+            "dropout": dropout,
+            "lr": lr,
+            "weight_decay": weight_decay,
+            "seed": seed,
+            "device": device,
+            "target_balance": target_balance,
+            "lambda_balance": lambda_balance,
+            "lambda_sharpness": lambda_sharpness,
+            "lambda_cut": lambda_cut,
+            "min_cut_size": min_cut_size,
+            "temperature": temperature,
+            "temperature_end": temperature_end,
+            "inference_temperature": final_temperature,
+            "lambda_supervised": lambda_supervised,
+            "init_checkpoint": str(init_checkpoint) if init_checkpoint is not None else None,
+            "dataset": {
+                "train_samples": len(train_samples),
+                "train_exact_labels": len(train_labelled_samples),
+                "val_samples": len(val_samples),
+                "alpha": alpha,
+                "split": bundle["metadata"]["split"],
+                "eval_max_samples": eval_max_samples,
+            },
+        },
+    )
 
     print_key_value_table(
         console,
@@ -158,6 +206,7 @@ def train_soft_model(
             ("train samples", len(train_samples)),
             ("train exact labels", len(train_labelled_samples)),
             ("val samples", len(val_samples)),
+            ("eval max samples", eval_max_samples if eval_max_samples is not None else "all"),
             ("temperature", temperature),
             ("temperature end", temperature_end if temperature_end is not None else "disabled"),
             ("checkpoint", checkpoint_path if checkpoint_path is not None else "disabled"),
@@ -165,157 +214,201 @@ def train_soft_model(
         use_rich=use_rich,
     )
 
-    with create_progress(console, use_rich=use_rich) as progress:
-        epoch_task = batch_task = None
-        if progress is not None:
-            epoch_task = progress.add_task("Epochs", total=epochs)
-            batch_task = progress.add_task("Batches", total=len(loader), visible=False)
+    try:
+        with create_progress(console, use_rich=use_rich) as progress:
+            epoch_task = batch_task = None
+            if progress is not None:
+                epoch_task = progress.add_task("Epochs", total=epochs)
+                batch_task = progress.add_task("Batches", total=len(loader), visible=False)
 
-        for epoch in range(1, epochs + 1):
-            model.train()
-            running_loss = 0.0
-            running_ratio = 0.0
-            running_supervised_loss = 0.0
-            batch_count = 0
-            epoch_temperature = (
-                temperature
-                if temperature_end is None or epochs <= 1
-                else temperature + (temperature_end - temperature) * ((epoch - 1) / (epochs - 1))
-            )
-            if progress is not None and epoch_task is not None and batch_task is not None:
-                progress.update(epoch_task, description=f"Epochs ({epoch}/{epochs})")
-                progress.reset(batch_task, total=len(loader), completed=0, visible=True, description=f"Epoch {epoch} batches")
-                batch_iterator = loader
-            elif tqdm is not None:
-                batch_iterator = tqdm(loader, desc=f"epoch {epoch}/{epochs}", leave=False)
-            else:
-                batch_iterator = loader
+            for epoch in range(1, epochs + 1):
+                model.train()
+                running_loss = 0.0
+                running_ratio = 0.0
+                running_supervised_loss = 0.0
+                batch_count = 0
+                epoch_temperature = (
+                    temperature
+                    if temperature_end is None or epochs <= 1
+                    else temperature + (temperature_end - temperature) * ((epoch - 1) / (epochs - 1))
+                )
+                if progress is not None and epoch_task is not None and batch_task is not None:
+                    progress.update(epoch_task, description=f"Epochs ({epoch}/{epochs})")
+                    progress.reset(batch_task, total=len(loader), completed=0, visible=True, description=f"Epoch {epoch} batches")
+                    batch_iterator = loader
+                elif tqdm is not None:
+                    batch_iterator = tqdm(loader, desc=f"epoch {epoch}/{epochs}", leave=False)
+                else:
+                    batch_iterator = loader
 
-            for batch in batch_iterator:
-                optimizer.zero_grad()
-                batch_loss = torch.zeros((), device=torch_device)
-                batch_ratio = 0.0
-                batch_supervised_loss = 0.0
-                for sample in batch:
-                    sample = move_sample_to_device(sample, torch_device)
-                    logits = model(
-                        sample["node_features"],
-                        sample["structural_edges"],
-                        sample["traffic_edges"],
-                        sample["traffic_weights"],
-                    )
-                    loss, metrics = _soft_loss(
-                        sample,
-                        logits,
-                        alpha=alpha,
-                        target_balance=target_balance,
-                        lambda_balance=lambda_balance,
-                        lambda_sharpness=lambda_sharpness,
-                        lambda_cut=lambda_cut,
-                        min_cut_size=min_cut_size,
-                        temperature=epoch_temperature,
-                        lambda_supervised=lambda_supervised,
-                    )
-                    batch_loss = batch_loss + loss
-                    batch_ratio += metrics["ratio"]
-                    batch_supervised_loss += metrics["supervised_loss"]
-                batch_loss = batch_loss / max(len(batch), 1)
-                batch_loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                optimizer.step()
-                global_step += 1
-                running_loss += float(batch_loss.item())
-                running_ratio += batch_ratio / max(len(batch), 1)
-                running_supervised_loss += batch_supervised_loss / max(len(batch), 1)
-                batch_count += 1
-                if progress is not None and batch_task is not None:
-                    progress.advance(batch_task)
-
-            scheduler.step()
-            train_metrics = evaluate_soft_model(
-                model,
-                train_labelled_samples,
-                alpha=alpha,
-                device=torch_device,
-                inference_temperature=final_temperature,
-            )
-            metrics = evaluate_soft_model(
-                model,
-                val_samples,
-                alpha=alpha,
-                device=torch_device,
-                inference_temperature=final_temperature,
-            )
-            avg_loss = running_loss / max(batch_count, 1)
-            avg_ratio = running_ratio / max(batch_count, 1)
-            avg_supervised_loss = running_supervised_loss / max(batch_count, 1)
-            epoch_summary = {
-                "epoch": epoch,
-                "global_step": global_step,
-                "train_loss": avg_loss,
-                "train_soft_ratio": avg_ratio,
-                "train_supervised_aux": avg_supervised_loss,
-                "train_decoded_ratio": train_metrics["decoded_ratio"],
-                "train_label_ratio": train_metrics["label_ratio"],
-                "train_regret": train_metrics["regret"],
-                "train_local_search_steps": train_metrics["improvement_steps"],
-                "temperature": epoch_temperature,
-                "lr": optimizer.param_groups[0]["lr"],
-                **metrics,
-            }
-            history.append(epoch_summary)
-            console.print(
-                f"epoch={epoch:>3}/{epochs} step={global_step:>5} train_loss={avg_loss:.6f} "
-                f"train_soft_ratio={avg_ratio:.6f} train_sup_aux={avg_supervised_loss:.6f} "
-                f"train_regret={train_metrics['regret']:.6f} temp={epoch_temperature:.3f} "
-                f"val_decoded_ratio={metrics['decoded_ratio']:.6f} "
-                f"val_label_ratio={metrics['label_ratio']:.6f} "
-                f"val_regret={metrics['regret']:.6f} "
-                f"val_local_search_steps={metrics['improvement_steps']:.3f}"
-            )
-            if progress is not None and epoch_task is not None:
-                progress.advance(epoch_task)
-            if progress is not None and batch_task is not None:
-                progress.update(batch_task, visible=False)
-            selection_metric = float(metrics["regret"]) if not math.isnan(float(metrics["regret"])) else float(metrics["decoded_ratio"])
-            if selection_metric < best_selection_metric:
-                best_selection_metric = selection_metric
-                best_metrics = metrics
-                if checkpoint_path is not None:
-                    ensure_parent_dir(checkpoint_path)
-                    torch.save(
+                for batch in batch_iterator:
+                    optimizer.zero_grad()
+                    batch_loss = torch.zeros((), device=torch_device)
+                    batch_ratio = 0.0
+                    batch_supervised_loss = 0.0
+                    for sample in batch:
+                        sample = move_sample_to_device(sample, torch_device)
+                        logits = model(
+                            sample["node_features"],
+                            sample["structural_edges"],
+                            sample["traffic_edges"],
+                            sample["traffic_weights"],
+                        )
+                        loss, metrics = _soft_loss(
+                            sample,
+                            logits,
+                            alpha=alpha,
+                            target_balance=target_balance,
+                            lambda_balance=lambda_balance,
+                            lambda_sharpness=lambda_sharpness,
+                            lambda_cut=lambda_cut,
+                            min_cut_size=min_cut_size,
+                            temperature=epoch_temperature,
+                            lambda_supervised=lambda_supervised,
+                        )
+                        batch_loss = batch_loss + loss
+                        batch_ratio += metrics["ratio"]
+                        batch_supervised_loss += metrics["supervised_loss"]
+                    batch_loss = batch_loss / max(len(batch), 1)
+                    batch_loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                    optimizer.step()
+                    global_step += 1
+                    running_loss += float(batch_loss.item())
+                    running_ratio += batch_ratio / max(len(batch), 1)
+                    running_supervised_loss += batch_supervised_loss / max(len(batch), 1)
+                    batch_count += 1
+                    log_wandb_metrics(
+                        wandb_run,
                         {
-                            "task": "soft",
-                            "model_state": model.state_dict(),
-                            "model_config": {
-                                "input_dim": train_samples[0]["node_features"].shape[1],
-                                "hidden_dim": hidden_dim,
-                                "num_layers": layers,
-                                "dropout": dropout,
-                            },
-                            "training_config": {
-                                "epochs": epochs,
-                                "batch_size": batch_size,
-                                "lr": lr,
-                                "weight_decay": weight_decay,
-                                "seed": seed,
-                                "device": device,
-                                "target_balance": target_balance,
-                                "lambda_balance": lambda_balance,
-                                "lambda_sharpness": lambda_sharpness,
-                                "lambda_cut": lambda_cut,
-                                "min_cut_size": min_cut_size,
-                                "temperature": temperature,
-                                "temperature_end": temperature_end,
-                                "inference_temperature": final_temperature,
-                                "lambda_supervised": lambda_supervised,
-                                "init_checkpoint": str(init_checkpoint) if init_checkpoint is not None else None,
-                            },
-                            "best_metrics": best_metrics,
-                            "history": history,
+                            "batch/loss": float(batch_loss.item()),
+                            "batch/soft_ratio": batch_ratio / max(len(batch), 1),
+                            "batch/supervised_aux": batch_supervised_loss / max(len(batch), 1),
+                            "batch/epoch": epoch,
+                            "batch/temperature": epoch_temperature,
+                            "batch/lr": optimizer.param_groups[0]["lr"],
                         },
-                        checkpoint_path,
+                        step=global_step,
                     )
+                    if progress is not None and batch_task is not None:
+                        progress.advance(batch_task)
+
+                scheduler.step()
+                train_metrics = evaluate_soft_model(
+                    model,
+                    train_labelled_samples,
+                    alpha=alpha,
+                    device=torch_device,
+                    inference_temperature=final_temperature,
+                    max_samples=eval_max_samples,
+                )
+                metrics = evaluate_soft_model(
+                    model,
+                    val_samples,
+                    alpha=alpha,
+                    device=torch_device,
+                    inference_temperature=final_temperature,
+                    max_samples=eval_max_samples,
+                )
+                avg_loss = running_loss / max(batch_count, 1)
+                avg_ratio = running_ratio / max(batch_count, 1)
+                avg_supervised_loss = running_supervised_loss / max(batch_count, 1)
+                epoch_summary = {
+                    "epoch": epoch,
+                    "global_step": global_step,
+                    "train_loss": avg_loss,
+                    "train_soft_ratio": avg_ratio,
+                    "train_supervised_aux": avg_supervised_loss,
+                    "train_decoded_ratio": train_metrics["decoded_ratio"],
+                    "train_label_ratio": train_metrics["label_ratio"],
+                    "train_regret": train_metrics["regret"],
+                    "train_local_search_steps": train_metrics["improvement_steps"],
+                    "temperature": epoch_temperature,
+                    "lr": optimizer.param_groups[0]["lr"],
+                    **metrics,
+                }
+                history.append(epoch_summary)
+                log_wandb_metrics(
+                    wandb_run,
+                    {
+                        "epoch/epoch": epoch,
+                        "epoch/global_step": global_step,
+                        "epoch/train_loss": avg_loss,
+                        "epoch/train_soft_ratio": avg_ratio,
+                        "epoch/train_supervised_aux": avg_supervised_loss,
+                        "epoch/train_decoded_ratio": train_metrics["decoded_ratio"],
+                        "epoch/train_label_ratio": train_metrics["label_ratio"],
+                        "epoch/train_regret": train_metrics["regret"],
+                        "epoch/train_local_search_steps": train_metrics["improvement_steps"],
+                        "epoch/temperature": epoch_temperature,
+                        "epoch/lr": optimizer.param_groups[0]["lr"],
+                        "epoch/val_decoded_ratio": metrics["decoded_ratio"],
+                        "epoch/val_label_ratio": metrics["label_ratio"],
+                        "epoch/val_regret": metrics["regret"],
+                        "epoch/val_local_search_steps": metrics["improvement_steps"],
+                    },
+                    step=global_step,
+                )
+                console.print(
+                    f"epoch={epoch:>3}/{epochs} step={global_step:>5} train_loss={avg_loss:.6f} "
+                    f"train_soft_ratio={avg_ratio:.6f} train_sup_aux={avg_supervised_loss:.6f} "
+                    f"train_regret={train_metrics['regret']:.6f} temp={epoch_temperature:.3f} "
+                    f"val_decoded_ratio={metrics['decoded_ratio']:.6f} "
+                    f"val_label_ratio={metrics['label_ratio']:.6f} "
+                    f"val_regret={metrics['regret']:.6f} "
+                    f"val_local_search_steps={metrics['improvement_steps']:.3f}"
+                )
+                if progress is not None and epoch_task is not None:
+                    progress.advance(epoch_task)
+                if progress is not None and batch_task is not None:
+                    progress.update(batch_task, visible=False)
+                selection_metric = float(metrics["regret"]) if not math.isnan(float(metrics["regret"])) else float(metrics["decoded_ratio"])
+                if selection_metric < best_selection_metric:
+                    best_selection_metric = selection_metric
+                    best_metrics = metrics
+                    if checkpoint_path is not None:
+                        ensure_parent_dir(checkpoint_path)
+                        torch.save(
+                            {
+                                "task": "soft",
+                                "model_state": model.state_dict(),
+                                "model_config": {
+                                    "input_dim": train_samples[0]["node_features"].shape[1],
+                                    "hidden_dim": hidden_dim,
+                                    "num_layers": layers,
+                                    "dropout": dropout,
+                                },
+                                "training_config": {
+                                    "epochs": epochs,
+                                    "batch_size": batch_size,
+                                    "lr": lr,
+                                    "weight_decay": weight_decay,
+                                    "seed": seed,
+                                    "device": device,
+                                    "target_balance": target_balance,
+                                    "lambda_balance": lambda_balance,
+                                    "lambda_sharpness": lambda_sharpness,
+                                    "lambda_cut": lambda_cut,
+                                    "min_cut_size": min_cut_size,
+                                    "temperature": temperature,
+                                    "temperature_end": temperature_end,
+                                    "inference_temperature": final_temperature,
+                                    "lambda_supervised": lambda_supervised,
+                                    "init_checkpoint": str(init_checkpoint) if init_checkpoint is not None else None,
+                                },
+                                "best_metrics": best_metrics,
+                                "history": history,
+                            },
+                            checkpoint_path,
+                        )
+    finally:
+        finish_wandb_run(
+            wandb_run,
+            summary={
+                "best_metrics": best_metrics,
+                "checkpoint": str(checkpoint_path) if checkpoint_path is not None else None,
+            },
+        )
 
     result = {
         "history": history,
@@ -365,6 +458,13 @@ def main() -> None:
     parser.add_argument("--inference-temperature", type=float, default=None)
     parser.add_argument("--lambda-supervised", type=float, default=0.0)
     parser.add_argument("--init-checkpoint", type=Path, default=None)
+    parser.add_argument("--wandb", action="store_true")
+    parser.add_argument("--wandb-project", type=str, default=None)
+    parser.add_argument("--wandb-entity", type=str, default=None)
+    parser.add_argument("--wandb-run-name", type=str, default=None)
+    parser.add_argument("--wandb-group", type=str, default=None)
+    parser.add_argument("--wandb-tags", nargs="*", default=None)
+    parser.add_argument("--eval-max-samples", type=int, default=None)
     parser.add_argument("--no-rich", action="store_true")
     args = parser.parse_args()
 
@@ -393,6 +493,13 @@ def main() -> None:
         lambda_supervised=args.lambda_supervised,
         init_checkpoint=args.init_checkpoint,
         use_rich=not args.no_rich,
+        wandb_enabled=args.wandb,
+        wandb_project=args.wandb_project,
+        wandb_entity=args.wandb_entity,
+        wandb_run_name=args.wandb_run_name,
+        wandb_group=args.wandb_group,
+        wandb_tags=args.wandb_tags,
+        eval_max_samples=args.eval_max_samples,
     )
 
 
