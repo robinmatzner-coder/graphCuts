@@ -1,0 +1,569 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb, amsthm, bm, mathtools}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{hyperref}
+
+\title{A Soft-Assignment MPNN Objective for Learning Limiting Cuts on Graphs}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{Overview}
+
+We consider the problem of learning a bipartition of the nodes of a graph into two subgraphs so as to minimize a \emph{limiting cut} objective:
+\[
+\text{limiting-cut ratio}
+=
+\frac{\text{traffic separated by the partition}}{\text{number of structural edges crossing the partition}}.
+\]
+Because the hard partition is discrete, direct optimization is non-differentiable. We therefore introduce a \emph{soft assignment model} in which a message-passing neural network (MPNN) outputs a probability for each node to belong to one side of the partition, and we optimize a differentiable relaxation of the limiting-cut ratio.
+
+\section{Problem Setup}
+
+Let
+\[
+G = (V,E)
+\]
+be an undirected structural graph with node set \(V=\{1,\dots,n\}\) and edge set \(E\subseteq V\times V\). Let
+\[
+A \in \{0,1\}^{n\times n}
+\]
+denote the adjacency matrix of the structural graph, so that \(A_{ij}=1\) if and only if \((i,j)\in E\), and \(A_{ii}=0\).
+
+Let
+\[
+T \in \mathbb{R}_{\ge 0}^{n\times n}
+\]
+be a nonnegative traffic or demand matrix, where \(T_{ij}\) measures the amount of traffic associated with separating nodes \(i\) and \(j\). In many cases \(T\) is taken to be symmetric with \(T_{ii}=0\), but the formulation below can be adapted if \(T\) is asymmetric.
+
+A hard bipartition is represented by a binary vector
+\[
+x \in \{0,1\}^n,
+\]
+where \(x_i=0\) indicates that node \(i\) belongs to subgraph \(S\), and \(x_i=1\) indicates that node \(i\) belongs to the complementary subgraph \(V\setminus S\).
+
+\section{Discrete Limiting-Cut Objective}
+
+For a hard assignment \(x\), define the cut indicator between two nodes \(i\) and \(j\) as
+\[
+\mathbf{1}[x_i \oplus x_j],
+\]
+where \(\oplus\) denotes XOR. This quantity is \(1\) exactly when the two nodes lie on opposite sides of the partition.
+
+The separated traffic induced by the partition is
+\[
+N(x) = \sum_{i<j} T_{ij}\,\mathbf{1}[x_i \oplus x_j].
+\]
+
+The number of structural graph edges crossing the partition is
+\[
+D(x) = \sum_{(i,j)\in E} \mathbf{1}[x_i \oplus x_j].
+\]
+
+The limiting-cut objective is then
+\[
+R(x) = \frac{N(x)}{D(x)},
+\]
+or, more robustly,
+\[
+R_\alpha(x) = \frac{N(x)}{D(x)+\alpha},
+\]
+for some small \(\alpha>0\) used to stabilize the denominator and avoid pathological behavior when very few edges are cut.
+
+\section{Soft Assignment Relaxation}
+
+To make the problem differentiable, we replace the hard binary assignment \(x\) by a soft assignment vector
+\[
+p = (p_1,\dots,p_n)\in(0,1)^n,
+\]
+where \(p_i\) is interpreted as the probability that node \(i\) belongs to side \(1\).
+
+Under an independent Bernoulli interpretation,
+\[
+x_i \sim \text{Bernoulli}(p_i),
+\]
+the probability that two nodes \(i\) and \(j\) are separated is
+\[
+q_{ij}
+=
+p_i(1-p_j) + p_j(1-p_i).
+\]
+This can also be written as
+\[
+q_{ij} = p_i + p_j - 2p_i p_j.
+\]
+
+This quantity serves as a soft analogue of the hard cut indicator \(\mathbf{1}[x_i \oplus x_j]\).
+
+\subsection{Soft Numerator}
+
+The expected separated traffic under the independent soft partition is
+\[
+N(p) = \sum_{i<j} T_{ij}\, q_{ij}.
+\]
+
+If \(T\) is stored sparsely as a weighted edge set \(E_T\), this becomes
+\[
+N(p) = \sum_{(i,j)\in E_T} T_{ij}\, q_{ij}.
+\]
+
+\subsection{Soft Denominator}
+
+The expected number of structural cut edges is
+\[
+D(p) = \sum_{(i,j)\in E} q_{ij}.
+\]
+
+Equivalently, in adjacency-matrix form for symmetric \(A\),
+\[
+D(p) = \sum_{i<j} A_{ij}\, q_{ij}.
+\]
+
+\subsection{Soft Limiting-Cut Ratio}
+
+The differentiable soft objective is
+\[
+R_\alpha(p) = \frac{N(p)}{D(p)+\alpha}.
+\]
+
+The learning objective is to minimize \(R_\alpha(p)\), equivalently
+\[
+\mathcal{L}_{\mathrm{ratio}}(p)
+=
+\frac{N(p)}{D(p)+\alpha}.
+\]
+
+\section{MPNN Soft Assignment Model}
+
+We define a message-passing neural network that maps graph and traffic information to nodewise soft partition probabilities.
+
+\subsection{Inputs}
+
+Each node \(i\) is initialized with a feature vector
+\[
+h_i^{(0)} \in \mathbb{R}^{d_0}.
+\]
+Typical input features include:
+\begin{itemize}[leftmargin=2em]
+    \item structural degree of node \(i\),
+    \item weighted traffic degree \(\sum_j T_{ij}\),
+    \item local clustering or centrality approximations,
+    \item optional problem-specific node attributes.
+\end{itemize}
+
+\subsection{Structural Message Passing}
+
+For \(l=0,\dots,L-1\), define the structural message aggregation
+\[
+m_{i,E}^{(l)}
+=
+\sum_{j \in \mathcal{N}_E(i)}
+\phi_E^{(l)}\!\left(h_i^{(l)}, h_j^{(l)}, e_{ij}\right),
+\]
+where \(\mathcal{N}_E(i)\) denotes the neighbors of node \(i\) in the structural graph, \(e_{ij}\) denotes optional structural edge features, and \(\phi_E^{(l)}\) is a learned message function.
+
+\subsection{Traffic Message Passing}
+
+If traffic is represented sparsely, we also define a traffic message aggregation
+\[
+m_{i,T}^{(l)}
+=
+\sum_{j \in \mathcal{N}_T(i)}
+\phi_T^{(l)}\!\left(h_i^{(l)}, h_j^{(l)}, T_{ij}\right),
+\]
+where \(\mathcal{N}_T(i)\) denotes the traffic neighbors of node \(i\), and \(\phi_T^{(l)}\) is a learned traffic-message function.
+
+\subsection{Node Update}
+
+The node representation is then updated as
+\[
+h_i^{(l+1)}
+=
+\psi^{(l)}\!\left(h_i^{(l)}, m_{i,E}^{(l)}, m_{i,T}^{(l)}\right),
+\]
+where \(\psi^{(l)}\) is a learned update map, typically implemented as an MLP or gated recurrent unit.
+
+\subsection{Output Head}
+
+After \(L\) message-passing layers, the network produces a logit
+\[
+z_i = \mathrm{MLP}_{\mathrm{out}}(h_i^{(L)}),
+\]
+and a soft partition probability
+\[
+p_i = \sigma\!\left(\frac{z_i}{\tau}\right),
+\]
+where \(\sigma\) is the logistic sigmoid and \(\tau>0\) is a temperature parameter. Lower temperatures encourage sharper outputs closer to \(\{0,1\}\).
+
+\section{Regularization Terms}
+
+Optimizing the soft ratio alone may lead to undesirable degenerate solutions. We therefore add regularization terms.
+
+\subsection{Balance Penalty}
+
+If balanced or nontrivial bipartitions are desired, define
+\[
+\bar p = \frac{1}{n}\sum_{i=1}^n p_i
+\]
+and penalize deviation from a target balance \(\rho\in(0,1)\), often \(\rho=\tfrac12\):
+\[
+\mathcal{L}_{\mathrm{bal}}(p)
+=
+(\bar p - \rho)^2.
+\]
+
+\subsection{Sharpness Penalty}
+
+To encourage crisp assignments, one may use
+\[
+\mathcal{L}_{\mathrm{sharp}}(p)
+=
+\frac{1}{n}\sum_{i=1}^n p_i(1-p_i),
+\]
+which is minimized when each \(p_i\in\{0,1\}\).
+
+An alternative is an entropy penalty
+\[
+\mathcal{L}_{\mathrm{ent}}(p)
+=
+\frac{1}{n}\sum_{i=1}^n
+\Bigl(
+- p_i \log p_i - (1-p_i)\log(1-p_i)
+\Bigr).
+\]
+
+\subsection{Cut Activity Penalty}
+
+To prevent the denominator from collapsing toward zero, one may impose a soft lower bound \(\tau_D > 0\) on the expected cut size:
+\[
+\mathcal{L}_{\mathrm{cut}}(p)
+=
+\max\{0,\tau_D - D(p)\}^2.
+\]
+
+\section{Full Training Objective}
+
+A practical full loss is
+\[
+\mathcal{L}(p)
+=
+\frac{N(p)}{D(p)+\alpha}
++ \lambda_{\mathrm{bal}} \mathcal{L}_{\mathrm{bal}}(p)
++ \lambda_{\mathrm{sharp}} \mathcal{L}_{\mathrm{sharp}}(p)
++ \lambda_{\mathrm{cut}} \mathcal{L}_{\mathrm{cut}}(p),
+\]
+where \(\lambda_{\mathrm{bal}}, \lambda_{\mathrm{sharp}}, \lambda_{\mathrm{cut}} \ge 0\) are tunable coefficients.
+
+Expanding \(N(p)\) and \(D(p)\), this becomes
+\[
+\mathcal{L}(p)
+=
+\frac{
+\sum_{i<j} T_{ij}(p_i+p_j-2p_i p_j)
+}{
+\sum_{(i,j)\in E}(p_i+p_j-2p_i p_j)+\alpha
+}
++ \lambda_{\mathrm{bal}} \mathcal{L}_{\mathrm{bal}}(p)
++ \lambda_{\mathrm{sharp}} \mathcal{L}_{\mathrm{sharp}}(p)
++ \lambda_{\mathrm{cut}} \mathcal{L}_{\mathrm{cut}}(p).
+\]
+
+\section{Sparse Implementation Form}
+
+For scalable implementation, it is preferable to compute both numerator and denominator over sparse edge lists rather than dense matrices.
+
+Suppose the traffic structure is represented by a weighted sparse edge list
+\[
+E_T = \{(u_k,v_k,w_k)\}_{k=1}^{m_T},
+\]
+where \(w_k = T_{u_k v_k}\), and the structural graph is represented by an edge list
+\[
+E = \{(a_r,b_r)\}_{r=1}^{m}.
+\]
+Then
+\[
+N(p)
+=
+\sum_{k=1}^{m_T}
+w_k \Bigl(p_{u_k} + p_{v_k} - 2 p_{u_k} p_{v_k}\Bigr),
+\]
+and
+\[
+D(p)
+=
+\sum_{r=1}^{m}
+\Bigl(p_{a_r} + p_{b_r} - 2 p_{a_r} p_{b_r}\Bigr).
+\]
+
+This form is well suited to GPU implementation.
+
+\section{Methodology}
+
+This section describes how data are generated, how the soft-assignment model is trained, and how its quality is evaluated before being used as a surrogate objective in larger optimization or reinforcement-learning pipelines.
+
+\subsection{Data Generation}
+
+The model should be trained on a diverse collection of graph instances so that it learns the limiting-cut objective rather than overfitting to a narrow structural family. Each training example consists of:
+\begin{itemize}[leftmargin=2em]
+    \item a structural graph \(G=(V,E)\),
+    \item a traffic matrix or sparse traffic graph \(T\),
+    \item optional exact or approximate optimal partitions,
+    \item exact objective statistics where available: \(N(x^\star)\), \(D(x^\star)\), and \(R_\alpha(x^\star)\).
+\end{itemize}
+
+\paragraph{Structural graph families.}
+To encourage generalization, the structural graph \(G\) should be sampled from multiple graph families, for example:
+\begin{itemize}[leftmargin=2em]
+    \item Erd\H{o}s--R\'enyi random graphs,
+    \item Barab\'asi--Albert preferential-attachment graphs,
+    \item Watts--Strogatz small-world graphs,
+    \item stochastic block models,
+    \item geometric graphs,
+    \item trees or grids with random shortcut edges.
+\end{itemize}
+The number of nodes, average degree, density, and community strength should be varied systematically.
+
+\paragraph{Traffic generation.}
+The traffic matrix \(T\) should also vary across regimes. Useful traffic-generation schemes include:
+\begin{itemize}[leftmargin=2em]
+    \item sparse random traffic,
+    \item community-aligned traffic,
+    \item community-opposing traffic,
+    \item hub-dominated traffic,
+    \item distance-based traffic,
+    \item low-rank latent traffic models.
+\end{itemize}
+The structural graph and traffic pattern should sometimes be correlated and sometimes decoupled. This prevents the model from relying on graph structure alone.
+
+\paragraph{Instance difficulty.}
+The training set should include both easy and hard examples. In particular, one should include:
+\begin{itemize}[leftmargin=2em]
+    \item graphs with strong community structure,
+    \item graphs with weak or ambiguous separators,
+    \item graphs with multiple near-optimal cuts,
+    \item graphs where high ratio competes with balance constraints,
+    \item sparse and dense traffic regimes.
+\end{itemize}
+
+\paragraph{Exact labels for small graphs.}
+For smaller graphs, an exact brute-force solver can be used to compute the optimal partition:
+\[
+ x^\star = \arg\min_{x \in \{0,1\}^n} R_\alpha(x).
+\]
+These exact instances are especially valuable for:
+\begin{itemize}[leftmargin=2em]
+    \item validating the soft surrogate,
+    \item supervised warm-start training,
+    \item calibrating decoding procedures,
+    \item evaluating approximation error.
+\end{itemize}
+Before scaling up large dataset generation, the exact solver should first be sanity-checked on tiny hand-constructed graphs whose optimal partitions can be verified analytically.
+
+\paragraph{Data splits.}
+The dataset should be divided into training, validation, and test sets, with special care taken to evaluate out-of-distribution generalization. Recommended splits include:
+\begin{itemize}[leftmargin=2em]
+    \item random split over instances,
+    \item holdout by graph family,
+    \item holdout by graph size,
+    \item holdout by traffic-generation regime.
+\end{itemize}
+
+\subsection{Training Procedure}
+
+The model is trained to map \((G,T)\) to a soft assignment vector \(p\). Training can be performed in one or two stages.
+
+\paragraph{Stage 1: direct soft-objective optimization.}
+The most basic training procedure minimizes the differentiable surrogate loss
+\[
+\mathcal{L}(p)
+=
+- \frac{N(p)}{D(p)+\alpha}
++ \lambda_{\mathrm{bal}} \mathcal{L}_{\mathrm{bal}}(p)
++ \lambda_{\mathrm{sharp}} \mathcal{L}_{\mathrm{sharp}}(p)
++ \lambda_{\mathrm{cut}} \mathcal{L}_{\mathrm{cut}}(p).
+\]
+This stage does not require exact optimal partitions and can be applied at scale.
+
+\paragraph{Stage 2: supervised warm start (optional).}
+If exact partitions \(x^\star\) are available for smaller graphs, a supervised auxiliary loss may be used:
+\[
+\mathcal{L}_{\mathrm{sup}}(p, x^\star)
+=
+\min\!\left\{
+\mathrm{BCE}(p,x^\star),
+\mathrm{BCE}(p,\mathbf{1}-x^\star)
+\right\},
+\]
+where the minimum accounts for partition symmetry. A combined training objective is then
+\[
+\mathcal{L}_{\mathrm{total}}
+=
+\lambda_{\mathrm{obj}} \mathcal{L}(p)
++
+\lambda_{\mathrm{sup}} \mathcal{L}_{\mathrm{sup}}(p, x^\star).
+\]
+
+\paragraph{Optimization details.}
+In practice, training should use mini-batches of graphs, with sparse implementations of both the numerator and denominator. Recommended implementation choices include:
+\begin{itemize}[leftmargin=2em]
+    \item Adam or AdamW optimization,
+    \item gradient clipping,
+    \item temperature annealing for the output sigmoid,
+    \item early stopping based on validation regret,
+    \item normalization of node and traffic features.
+\end{itemize}
+
+\paragraph{Curriculum.}
+A curriculum over graph size is helpful. One may begin training on smaller graphs, where the objective landscape is easier and exact supervision is available, and then gradually increase graph size and structural diversity.
+
+\subsection{Decoding and Postprocessing}
+
+Because the trained model outputs soft probabilities \(p_i\), a decoding step is required to produce a hard partition. Recommended decoding methods are:
+\begin{itemize}[leftmargin=2em]
+    \item thresholding at \(0.5\),
+    \item sweep-cut decoding over sorted \(p_i\),
+    \item Bernoulli sampling followed by discrete evaluation,
+    \item local search refinement after an initial hard cut is produced.
+\end{itemize}
+In practice, sweep-cut decoding and sampling with local refinement often outperform naive thresholding.
+
+\subsection{Evaluation Protocol}
+
+The key question is not only whether the model optimizes the soft objective, but whether it produces hard partitions that are accurate enough to be used as a reliable objective surrogate inside larger optimization procedures.
+
+\paragraph{Primary partition-quality metrics.}
+On each test graph, let \(\hat{x}\) denote the decoded partition produced by the model. Compare it against the best available reference solution \(x^\star\). The most important metrics are:
+\begin{itemize}[leftmargin=2em]
+    \item \textbf{Objective ratio:}
+    \[
+    R_\alpha(\hat{x}).
+    \]
+    \item \textbf{Regret:}
+    \[
+    \mathrm{regret}
+    =
+    R_\alpha(\hat{x}) - R_\alpha(x^\star).
+    \]
+    \item \textbf{Relative regret:}
+    \[
+    \mathrm{relative\ regret}
+    =
+    \frac{R_\alpha(\hat{x}) - R_\alpha(x^\star)}{R_\alpha(x^\star)}.
+    \]
+    \item \textbf{Numerator and denominator error:}
+    compare \(N(\hat{x})\) and \(D(\hat{x})\) separately to their reference values.
+\end{itemize}
+
+\paragraph{Calibration of soft scores.}
+Since the model may later be used as a surrogate objective, it is important to assess whether the soft scores are predictive of the true discrete scores. Useful measures include:
+\begin{itemize}[leftmargin=2em]
+    \item rank correlation between soft objective values and decoded hard objective values,
+    \item rank correlation between model-selected candidates and exact candidates on small graphs,
+    \item calibration of predicted partition quality under multiple decoding schemes.
+\end{itemize}
+
+\paragraph{Approximation fidelity.}
+To justify use as an optimization objective, one should measure whether improving the soft objective actually improves the true discrete objective. This can be tested by:
+\begin{itemize}[leftmargin=2em]
+    \item generating multiple candidate partitions from the model,
+    \item ordering them by soft score,
+    \item checking whether the ordering agrees with the true discrete limiting-cut score.
+\end{itemize}
+High ordering agreement is crucial if the model is to be used inside search or reinforcement learning.
+
+\paragraph{Generalization tests.}
+Evaluation should include:
+\begin{itemize}[leftmargin=2em]
+    \item unseen graph families,
+    \item unseen graph sizes,
+    \item unseen traffic patterns,
+    \item different density and community-strength regimes.
+\end{itemize}
+This determines whether the model has learned the underlying objective rather than memorizing a generator distribution.
+
+\paragraph{Ablation studies.}
+To understand accuracy and failure modes, one should compare:
+\begin{itemize}[leftmargin=2em]
+    \item structure-only MPNN vs.\ dual structure-traffic MPNN,
+    \item direct soft-objective training vs.\ supervised warm start,
+    \item threshold decoding vs.\ sweep-cut vs.\ sampling,
+    \item with and without balance or sharpness regularization.
+\end{itemize}
+
+\paragraph{Reliability for downstream optimization.}
+Finally, the surrogate should be tested inside an actual optimization loop. For example:
+\begin{itemize}[leftmargin=2em]
+    \item use the model score to rank candidate graphs or candidate edge additions,
+    \item periodically verify the true objective using an exact or high-quality discrete solver,
+    \item measure how often surrogate-guided search selects candidates that are truly better under the exact objective.
+\end{itemize}
+The surrogate is suitable for optimization only if it exhibits low regret and strong ranking fidelity under this downstream usage.
+
+\section{Inference: From Soft to Hard Partitions}
+
+After training, the model outputs a soft assignment \(p\). Several decoding strategies are possible.
+
+\subsection{Thresholding}
+
+The simplest decoding is
+\[
+x_i = \mathbf{1}[p_i > 0.5].
+\]
+
+\subsection{Sweep Cut}
+
+A stronger alternative is to sort nodes by their soft scores \(p_i\) and evaluate all threshold-induced partitions. Specifically:
+\begin{enumerate}[leftmargin=2em]
+    \item Sort the nodes so that
+    \[
+    p_{\pi(1)} \le p_{\pi(2)} \le \cdots \le p_{\pi(n)}.
+    \]
+    \item For each \(k=1,\dots,n-1\), define
+    \[
+    S_k = \{\pi(1),\dots,\pi(k)\}.
+    \]
+    \item Evaluate the discrete limiting-cut score of the cut induced by \(S_k\).
+    \item Return the best threshold cut.
+\end{enumerate}
+
+\subsection{Sampling and Local Refinement}
+
+One may also sample hard assignments
+\[
+x_i \sim \mathrm{Bernoulli}(p_i),
+\]
+evaluate them under the true discrete objective, and refine them with local search.
+
+\section{Remarks}
+
+\begin{enumerate}[leftmargin=2em]
+    \item The soft objective is symmetric under exchanging the two sides of the cut, which matches the underlying partition symmetry.
+    \item If exact optimal cuts are available for small graphs, the model can be warm-started with a supervised loss in addition to the soft objective.
+    \item The use of separate structural and traffic message channels is often important, since the denominator and numerator arise from different relations.
+    \item For dense traffic matrices, one may use a top-\(k\) sparsification of traffic edges or a low-rank traffic embedding to improve scalability.
+\end{enumerate}
+
+\section{Summary}
+
+The proposed soft-assignment model consists of:
+\begin{enumerate}[leftmargin=2em]
+    \item an MPNN that outputs nodewise soft partition probabilities \(p_i\),
+    \item a differentiable soft cut indicator
+    \[
+    q_{ij} = p_i + p_j - 2p_i p_j,
+    \]
+    \item a soft limiting-cut objective
+    \[
+    \frac{\text{soft separated traffic}}{\text{soft structural cut edges}+\alpha},
+    \]
+    \item and optional regularization promoting balanced, sharp, and nondegenerate cuts.
+\end{enumerate}
+
+This provides a clean, non-RL formulation for learning graph partitions that approximately minimize the limiting-cut objective while remaining fully differentiable.
+
+\end{document}

@@ -1,0 +1,400 @@
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+import torch
+from torch import nn
+from torch.utils.data import DataLoader
+
+from graphcuts.cli import create_console, create_progress, print_key_value_table
+from graphcuts.data import GraphSampleDataset, load_dataset_bundle
+from graphcuts.evaluate import collect_model_records, summarize_records
+from graphcuts.models import DualChannelMPNN
+from graphcuts.objectives import (
+    balance_penalty,
+    cut_activity_penalty,
+    sharpness_penalty,
+    soft_limiting_cut,
+)
+from graphcuts.utils import choose_device, ensure_parent_dir, move_sample_to_device, set_seed
+
+try:
+    from tqdm import tqdm
+except ImportError:  # pragma: no cover - tqdm is currently a project dependency.
+    tqdm = None
+
+
+def _collate_graphs(batch: list[dict]) -> list[dict]:
+    return batch
+
+
+def _supervised_aux_loss(logits: torch.Tensor, label_partition: torch.Tensor) -> torch.Tensor:
+    target = label_partition.to(torch.float32)
+    criterion = nn.BCEWithLogitsLoss()
+    return torch.minimum(
+        criterion(logits, target),
+        criterion(logits, 1.0 - target),
+    )
+
+
+def _soft_loss(
+    sample: dict,
+    logits: torch.Tensor,
+    alpha: float,
+    target_balance: float,
+    lambda_balance: float,
+    lambda_sharpness: float,
+    lambda_cut: float,
+    min_cut_size: float,
+    temperature: float,
+    lambda_supervised: float,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    probabilities = torch.sigmoid(logits / temperature)
+    objective = soft_limiting_cut(
+        probabilities,
+        sample["structural_edges"],
+        sample["traffic_edges"],
+        sample["traffic_weights"],
+        alpha=alpha,
+    )
+    loss = objective["ratio"]
+    loss = loss + lambda_balance * balance_penalty(probabilities, target_balance=target_balance)
+    loss = loss + lambda_sharpness * sharpness_penalty(probabilities)
+    loss = loss + lambda_cut * cut_activity_penalty(objective["denominator"], min_cut_size=min_cut_size)
+    supervised_loss_value = 0.0
+    if lambda_supervised > 0.0 and "label_partition" in sample:
+        supervised = _supervised_aux_loss(logits, sample["label_partition"])
+        loss = loss + lambda_supervised * supervised
+        supervised_loss_value = float(supervised.item())
+    metrics = {
+        "ratio": float(objective["ratio"].item()),
+        "expected_cut": float(objective["denominator"].item()),
+        "supervised_loss": supervised_loss_value,
+    }
+    return loss, metrics
+
+
+def evaluate_soft_model(
+    model: DualChannelMPNN,
+    samples: list[dict],
+    alpha: float,
+    device: torch.device,
+    inference_temperature: float = 1.0,
+) -> dict[str, float | int]:
+    records = collect_model_records(
+        model,
+        samples,
+        alpha=alpha,
+        device=device,
+        inference_temperature=inference_temperature,
+    )
+    return summarize_records(records)
+
+
+def train_soft_model(
+    bundle: dict,
+    *,
+    epochs: int = 40,
+    batch_size: int = 8,
+    hidden_dim: int = 64,
+    layers: int = 4,
+    dropout: float = 0.0,
+    lr: float = 3.0e-4,
+    weight_decay: float = 1.0e-4,
+    device: str = "auto",
+    seed: int = 7,
+    checkpoint: str | Path | None = None,
+    history_output: str | Path | None = None,
+    target_balance: float = 0.5,
+    lambda_balance: float = 0.1,
+    lambda_sharpness: float = 0.02,
+    lambda_cut: float = 0.05,
+    min_cut_size: float = 1.0,
+    temperature: float = 1.0,
+    temperature_end: float | None = None,
+    inference_temperature: float | None = None,
+    lambda_supervised: float = 0.0,
+    init_checkpoint: str | Path | None = None,
+    use_rich: bool = True,
+) -> dict:
+    set_seed(seed)
+    torch_device = choose_device(device)
+    alpha = float(bundle["metadata"]["alpha"])
+    console = create_console(use_rich=use_rich)
+    train_samples = bundle["train"]
+    val_samples = bundle["val"]
+    train_labelled_samples = [sample for sample in train_samples if "label_ratio" in sample]
+
+    model = DualChannelMPNN(
+        input_dim=train_samples[0]["node_features"].shape[1],
+        hidden_dim=hidden_dim,
+        num_layers=layers,
+        dropout=dropout,
+    ).to(torch_device)
+    if init_checkpoint is not None:
+        init_state = torch.load(Path(init_checkpoint), map_location=torch_device)
+        model.load_state_dict(init_state["model_state"])
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1))
+    loader = DataLoader(GraphSampleDataset(train_samples), batch_size=batch_size, shuffle=True, collate_fn=_collate_graphs)
+
+    history: list[dict[str, float | int]] = []
+    best_selection_metric = float("inf")
+    best_metrics: dict[str, float | int] | None = None
+    checkpoint_path = Path(checkpoint) if checkpoint is not None else None
+    final_temperature = inference_temperature if inference_temperature is not None else (temperature_end if temperature_end is not None else temperature)
+    global_step = 0
+
+    print_key_value_table(
+        console,
+        "Soft training",
+        [
+            ("device", torch_device),
+            ("epochs", epochs),
+            ("batch size", batch_size),
+            ("train samples", len(train_samples)),
+            ("train exact labels", len(train_labelled_samples)),
+            ("val samples", len(val_samples)),
+            ("temperature", temperature),
+            ("temperature end", temperature_end if temperature_end is not None else "disabled"),
+            ("checkpoint", checkpoint_path if checkpoint_path is not None else "disabled"),
+        ],
+        use_rich=use_rich,
+    )
+
+    with create_progress(console, use_rich=use_rich) as progress:
+        epoch_task = batch_task = None
+        if progress is not None:
+            epoch_task = progress.add_task("Epochs", total=epochs)
+            batch_task = progress.add_task("Batches", total=len(loader), visible=False)
+
+        for epoch in range(1, epochs + 1):
+            model.train()
+            running_loss = 0.0
+            running_ratio = 0.0
+            running_supervised_loss = 0.0
+            batch_count = 0
+            epoch_temperature = (
+                temperature
+                if temperature_end is None or epochs <= 1
+                else temperature + (temperature_end - temperature) * ((epoch - 1) / (epochs - 1))
+            )
+            if progress is not None and epoch_task is not None and batch_task is not None:
+                progress.update(epoch_task, description=f"Epochs ({epoch}/{epochs})")
+                progress.reset(batch_task, total=len(loader), completed=0, visible=True, description=f"Epoch {epoch} batches")
+                batch_iterator = loader
+            elif tqdm is not None:
+                batch_iterator = tqdm(loader, desc=f"epoch {epoch}/{epochs}", leave=False)
+            else:
+                batch_iterator = loader
+
+            for batch in batch_iterator:
+                optimizer.zero_grad()
+                batch_loss = torch.zeros((), device=torch_device)
+                batch_ratio = 0.0
+                batch_supervised_loss = 0.0
+                for sample in batch:
+                    sample = move_sample_to_device(sample, torch_device)
+                    logits = model(
+                        sample["node_features"],
+                        sample["structural_edges"],
+                        sample["traffic_edges"],
+                        sample["traffic_weights"],
+                    )
+                    loss, metrics = _soft_loss(
+                        sample,
+                        logits,
+                        alpha=alpha,
+                        target_balance=target_balance,
+                        lambda_balance=lambda_balance,
+                        lambda_sharpness=lambda_sharpness,
+                        lambda_cut=lambda_cut,
+                        min_cut_size=min_cut_size,
+                        temperature=epoch_temperature,
+                        lambda_supervised=lambda_supervised,
+                    )
+                    batch_loss = batch_loss + loss
+                    batch_ratio += metrics["ratio"]
+                    batch_supervised_loss += metrics["supervised_loss"]
+                batch_loss = batch_loss / max(len(batch), 1)
+                batch_loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                optimizer.step()
+                global_step += 1
+                running_loss += float(batch_loss.item())
+                running_ratio += batch_ratio / max(len(batch), 1)
+                running_supervised_loss += batch_supervised_loss / max(len(batch), 1)
+                batch_count += 1
+                if progress is not None and batch_task is not None:
+                    progress.advance(batch_task)
+
+            scheduler.step()
+            train_metrics = evaluate_soft_model(
+                model,
+                train_labelled_samples,
+                alpha=alpha,
+                device=torch_device,
+                inference_temperature=final_temperature,
+            )
+            metrics = evaluate_soft_model(
+                model,
+                val_samples,
+                alpha=alpha,
+                device=torch_device,
+                inference_temperature=final_temperature,
+            )
+            avg_loss = running_loss / max(batch_count, 1)
+            avg_ratio = running_ratio / max(batch_count, 1)
+            avg_supervised_loss = running_supervised_loss / max(batch_count, 1)
+            epoch_summary = {
+                "epoch": epoch,
+                "global_step": global_step,
+                "train_loss": avg_loss,
+                "train_soft_ratio": avg_ratio,
+                "train_supervised_aux": avg_supervised_loss,
+                "train_decoded_ratio": train_metrics["decoded_ratio"],
+                "train_label_ratio": train_metrics["label_ratio"],
+                "train_regret": train_metrics["regret"],
+                "train_local_search_steps": train_metrics["improvement_steps"],
+                "temperature": epoch_temperature,
+                "lr": optimizer.param_groups[0]["lr"],
+                **metrics,
+            }
+            history.append(epoch_summary)
+            console.print(
+                f"epoch={epoch:>3}/{epochs} step={global_step:>5} train_loss={avg_loss:.6f} "
+                f"train_soft_ratio={avg_ratio:.6f} train_sup_aux={avg_supervised_loss:.6f} "
+                f"train_regret={train_metrics['regret']:.6f} temp={epoch_temperature:.3f} "
+                f"val_decoded_ratio={metrics['decoded_ratio']:.6f} "
+                f"val_label_ratio={metrics['label_ratio']:.6f} "
+                f"val_regret={metrics['regret']:.6f} "
+                f"val_local_search_steps={metrics['improvement_steps']:.3f}"
+            )
+            if progress is not None and epoch_task is not None:
+                progress.advance(epoch_task)
+            if progress is not None and batch_task is not None:
+                progress.update(batch_task, visible=False)
+            selection_metric = float(metrics["regret"]) if not math.isnan(float(metrics["regret"])) else float(metrics["decoded_ratio"])
+            if selection_metric < best_selection_metric:
+                best_selection_metric = selection_metric
+                best_metrics = metrics
+                if checkpoint_path is not None:
+                    ensure_parent_dir(checkpoint_path)
+                    torch.save(
+                        {
+                            "task": "soft",
+                            "model_state": model.state_dict(),
+                            "model_config": {
+                                "input_dim": train_samples[0]["node_features"].shape[1],
+                                "hidden_dim": hidden_dim,
+                                "num_layers": layers,
+                                "dropout": dropout,
+                            },
+                            "training_config": {
+                                "epochs": epochs,
+                                "batch_size": batch_size,
+                                "lr": lr,
+                                "weight_decay": weight_decay,
+                                "seed": seed,
+                                "device": device,
+                                "target_balance": target_balance,
+                                "lambda_balance": lambda_balance,
+                                "lambda_sharpness": lambda_sharpness,
+                                "lambda_cut": lambda_cut,
+                                "min_cut_size": min_cut_size,
+                                "temperature": temperature,
+                                "temperature_end": temperature_end,
+                                "inference_temperature": final_temperature,
+                                "lambda_supervised": lambda_supervised,
+                                "init_checkpoint": str(init_checkpoint) if init_checkpoint is not None else None,
+                            },
+                            "best_metrics": best_metrics,
+                            "history": history,
+                        },
+                        checkpoint_path,
+                    )
+
+    result = {
+        "history": history,
+        "best_metrics": best_metrics,
+        "checkpoint": str(checkpoint_path) if checkpoint_path is not None else None,
+    }
+    if history_output is not None:
+        history_path = Path(history_output)
+        ensure_parent_dir(history_path)
+        history_path.write_text(json.dumps(result, indent=2))
+    if best_metrics is not None:
+        print_key_value_table(
+            console,
+            "Best validation metrics",
+            [
+                ("decoded ratio", best_metrics["decoded_ratio"]),
+                ("label ratio", best_metrics["label_ratio"]),
+                ("regret", best_metrics["regret"]),
+                ("local-search steps", best_metrics["improvement_steps"]),
+            ],
+            use_rich=use_rich,
+        )
+    return result
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train the differentiable soft limiting-cut MPNN learner.")
+    parser.add_argument("--dataset", type=Path, required=True)
+    parser.add_argument("--epochs", type=int, default=40)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--hidden-dim", type=int, default=64)
+    parser.add_argument("--layers", type=int, default=4)
+    parser.add_argument("--dropout", type=float, default=0.0)
+    parser.add_argument("--lr", type=float, default=3.0e-4)
+    parser.add_argument("--weight-decay", type=float, default=1.0e-4)
+    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--checkpoint", type=Path, default=Path("checkpoints/soft.pt"))
+    parser.add_argument("--history-output", type=Path, default=None)
+    parser.add_argument("--target-balance", type=float, default=0.5)
+    parser.add_argument("--lambda-balance", type=float, default=0.1)
+    parser.add_argument("--lambda-sharpness", type=float, default=0.02)
+    parser.add_argument("--lambda-cut", type=float, default=0.05)
+    parser.add_argument("--min-cut-size", type=float, default=1.0)
+    parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument("--temperature-end", type=float, default=None)
+    parser.add_argument("--inference-temperature", type=float, default=None)
+    parser.add_argument("--lambda-supervised", type=float, default=0.0)
+    parser.add_argument("--init-checkpoint", type=Path, default=None)
+    parser.add_argument("--no-rich", action="store_true")
+    args = parser.parse_args()
+
+    bundle = load_dataset_bundle(args.dataset)
+    train_soft_model(
+        bundle,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        hidden_dim=args.hidden_dim,
+        layers=args.layers,
+        dropout=args.dropout,
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+        device=args.device,
+        seed=args.seed,
+        checkpoint=args.checkpoint,
+        history_output=args.history_output,
+        target_balance=args.target_balance,
+        lambda_balance=args.lambda_balance,
+        lambda_sharpness=args.lambda_sharpness,
+        lambda_cut=args.lambda_cut,
+        min_cut_size=args.min_cut_size,
+        temperature=args.temperature,
+        temperature_end=args.temperature_end,
+        inference_temperature=args.inference_temperature,
+        lambda_supervised=args.lambda_supervised,
+        init_checkpoint=args.init_checkpoint,
+        use_rich=not args.no_rich,
+    )
+
+
+if __name__ == "__main__":
+    main()
